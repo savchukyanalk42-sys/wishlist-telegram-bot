@@ -1,0 +1,74 @@
+import asyncio
+import logging
+import os
+from aiohttp import web
+from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+
+from config import load_config
+from db.database import init_db
+from handlers import register_all_routers
+from services.scheduler import setup_scheduler
+
+
+async def _health_handler(_request: web.Request) -> web.Response:
+    return web.Response(text="Wishlist & Events Bot is running!")
+
+
+async def _start_health_server() -> web.AppRunner | None:
+    port_str = os.getenv("PORT")
+    if not port_str:
+        return None
+
+    app = web.Application()
+    app.router.add_get("/", _health_handler)
+    app.router.add_get("/health", _health_handler)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, host="0.0.0.0", port=int(port_str))
+    await site.start()
+    logging.info("Health-check HTTP server started on port %s", port_str)
+    return runner
+
+
+async def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+    )
+
+    config = load_config()
+    await init_db(config.db_path)
+
+    bot = Bot(
+        token=config.bot_token,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    dp = Dispatcher()
+    dp["db_path"] = config.db_path
+    dp["config"] = config
+
+    register_all_routers(dp)
+
+    scheduler = setup_scheduler(
+        bot=bot,
+        db_path=config.db_path,
+        hour=config.reminder_hour,
+        weeks_before=config.reminder_weeks_before,
+    )
+    scheduler.start()
+    web_runner = await _start_health_server()
+
+    try:
+        await bot.delete_webhook(drop_pending_updates=True)
+        await dp.start_polling(bot)
+    finally:
+        scheduler.shutdown(wait=False)
+        if web_runner:
+            await web_runner.cleanup()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
