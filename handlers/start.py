@@ -4,12 +4,24 @@ from aiogram import Router
 from aiogram.filters import CommandStart, CommandObject
 from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton
 
-from db.queries import get_wishlist_by_code, save_friend_wishlist, get_wishlist_items
+from db.queries import (
+    get_wishlist_by_code,
+    save_friend_wishlist,
+    get_wishlist_items,
+    get_wishlist_categories,
+)
 from keyboards.reply import get_main_menu
-from keyboards.inline import get_wishlist_manage_kb
+from keyboards.inline import get_single_wishlist_kb
 from handlers.guest import send_guest_wishlist_entry
+from services.backup import trigger_backup
 
 router = Router(name="start")
+
+
+@router.channel_post()
+async def get_channel_id_helper(message: Message) -> None:
+    if (message.text or "").strip().lower() == "/id":
+        await message.answer(f"<code>BACKUP_CHAT_ID={message.chat.id}</code>")
 
 
 @router.message(CommandStart())
@@ -27,6 +39,7 @@ async def cmd_start(message: Message, command: CommandObject, db_path: str) -> N
             (user.id, user.username, user.full_name),
         )
         await db.commit()
+    trigger_backup()
 
     payload = command.args
     if payload and payload.startswith("wl_"):
@@ -35,20 +48,21 @@ async def cmd_start(message: Message, command: CommandObject, db_path: str) -> N
 
         if not wishlist:
             await message.answer(
-                "⚠️ Вішліст за цим посиланням не знайдено або власник його видалив.",
+                "⚠️ Вішліст за цим посиланням не знайдено.",
                 reply_markup=get_main_menu(),
             )
             return
 
         if wishlist["owner_id"] == user.id:
             items = await get_wishlist_items(db_path, wishlist["id"])
+            cats = await get_wishlist_categories(db_path, wishlist["id"])
             await message.answer(
-                f"👋 Це ваш власний вішліст <b>«{escape(wishlist['title'])}»</b>.",
+                "👋 Це ваш власний вішліст.",
                 reply_markup=get_main_menu(),
             )
             await message.answer(
-                f"🎁 <b>{escape(wishlist['title'])}</b>\n📦 Бажанок: <b>{len(items)}</b>",
-                reply_markup=get_wishlist_manage_kb(wishlist["id"], len(items)),
+                f"🎁 <b>Ваш вішліст</b>\n📦 Усього бажанок: <b>{len(items)}</b>",
+                reply_markup=get_single_wishlist_kb(wishlist["id"], len(items), cats),
             )
             if items:
                 preview_kb = InlineKeyboardMarkup(
@@ -56,20 +70,20 @@ async def cmd_start(message: Message, command: CommandObject, db_path: str) -> N
                         [
                             InlineKeyboardButton(
                                 text="👁 Переглянути очима гостя (тест)",
-                                callback_data=f"guest_wl:{wishlist['id']}:0",
+                                callback_data=f"guest_cats:{wishlist['id']}",
                             )
                         ]
                     ]
                 )
                 await message.answer(
-                    "Хочете перевірити, як список бачать друзі?",
+                    "Хочете перевірити, як вішліст бачать друзі?",
                     reply_markup=preview_kb,
                 )
             return
 
         await save_friend_wishlist(db_path, user.id, wishlist["id"])
         await message.answer(
-            f"📌 Вішліст збережено у розділ <b>«👀 Списки друзів»</b>!",
+            "📌 Вішліст друга збережено у розділ <b>«👀 Списки друзів»</b>!",
             reply_markup=get_main_menu(),
         )
         await send_guest_wishlist_entry(message, db_path, wishlist, user.id)
@@ -77,7 +91,7 @@ async def cmd_start(message: Message, command: CommandObject, db_path: str) -> N
 
     await message.answer(
         f"Привіт, <b>{escape(user.full_name)}</b>! 👋\n\n"
-        "Я допоможу створювати списки бажань, ділитися ними з друзями без спойлерів "
-        "та заздалегідь нагадуватиму про важливі дати за 14 днів.",
+        "Тут у вас один зручний вішліст із постійним посиланням для друзів, "
+        "категоріями за бажанням та нагадуваннями про важливі дати за 2 тижні.",
         reply_markup=get_main_menu(),
     )

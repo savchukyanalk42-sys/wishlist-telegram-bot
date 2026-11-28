@@ -9,8 +9,8 @@ async def init_db(db_path: str) -> None:
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
                 username TEXT,
-                full_name TEXT NOT NULL,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                full_name TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
 
@@ -19,7 +19,8 @@ async def init_db(db_path: str) -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 owner_id INTEGER NOT NULL,
                 title TEXT NOT NULL,
-                share_code TEXT NOT NULL UNIQUE,
+                share_code TEXT UNIQUE NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (owner_id) REFERENCES users (user_id) ON DELETE CASCADE
             );
         """)
@@ -29,6 +30,7 @@ async def init_db(db_path: str) -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 wishlist_id INTEGER NOT NULL,
                 title TEXT NOT NULL,
+                category TEXT,
                 price TEXT,
                 url TEXT,
                 photo_id TEXT,
@@ -37,12 +39,28 @@ async def init_db(db_path: str) -> None:
             );
         """)
 
+        cursor = await db.execute("PRAGMA table_info(items);")
+        columns = [row[1] for row in await cursor.fetchall()]
+        if "category" not in columns:
+            await db.execute("ALTER TABLE items ADD COLUMN category TEXT;")
+
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS saved_wishlists (
+                user_id INTEGER NOT NULL,
+                wishlist_id INTEGER NOT NULL,
+                saved_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (user_id, wishlist_id),
+                FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE CASCADE,
+                FOREIGN KEY (wishlist_id) REFERENCES wishlists (id) ON DELETE CASCADE
+            );
+        """)
+
         await db.execute("""
             CREATE TABLE IF NOT EXISTS bookings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                item_id INTEGER NOT NULL UNIQUE,
+                item_id INTEGER UNIQUE NOT NULL,
                 booker_id INTEGER NOT NULL,
-                booked_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                booked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (item_id) REFERENCES items (id) ON DELETE CASCADE,
                 FOREIGN KEY (booker_id) REFERENCES users (user_id) ON DELETE CASCADE
             );
@@ -56,6 +74,7 @@ async def init_db(db_path: str) -> None:
                 question TEXT NOT NULL,
                 answer TEXT,
                 is_answered INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (item_id) REFERENCES items (id) ON DELETE CASCADE,
                 FOREIGN KEY (asker_id) REFERENCES users (user_id) ON DELETE CASCADE
             );
@@ -71,16 +90,6 @@ async def init_db(db_path: str) -> None:
                 wishlist_id INTEGER,
                 FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE CASCADE,
                 FOREIGN KEY (wishlist_id) REFERENCES wishlists (id) ON DELETE SET NULL
-            );
-        """)
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS saved_wishlists (
-                user_id INTEGER NOT NULL,
-                wishlist_id INTEGER NOT NULL,
-                saved_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (user_id, wishlist_id),
-                FOREIGN KEY (user_id) REFERENCES users (user_id) ON DELETE CASCADE,
-                FOREIGN KEY (wishlist_id) REFERENCES wishlists (id) ON DELETE CASCADE
             );
         """)
 

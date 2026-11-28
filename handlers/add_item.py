@@ -6,12 +6,19 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import StatesGroup, State
 from aiogram.types import Message, CallbackQuery, BufferedInputFile
 
-from db.queries import get_user_wishlists, get_wishlist_by_id, add_item
+from db.queries import (
+    SUGGESTED_CATEGORIES,
+    get_or_create_main_wishlist,
+    get_wishlist_by_id,
+    get_wishlist_categories,
+    get_wishlist_items,
+    add_item,
+)
 from keyboards.reply import get_main_menu, get_step_back_kb, get_skip_kb
 from keyboards.inline import (
-    get_choose_wishlist_for_item_kb,
     get_add_mode_kb,
-    get_wishlist_manage_kb,
+    get_category_pick_kb,
+    get_single_wishlist_kb,
 )
 from services.parser import fetch_product_info, extract_url
 
@@ -26,6 +33,16 @@ class AddItemFSM(StatesGroup):
     price = State()
     manual_url = State()
     comment = State()
+    category = State()
+    custom_category = State()
+
+
+def _merge_categories(existing: list[str]) -> list[str]:
+    merged: list[str] = list(SUGGESTED_CATEGORIES)
+    for cat in existing:
+        if cat not in merged:
+            merged.append(cat)
+    return merged
 
 
 @router.message(StateFilter("*"), F.text == "❌ Скасувати")
@@ -38,30 +55,19 @@ async def cancel_any_fsm(message: Message, state: FSMContext) -> None:
     await message.answer("❌ Дію скасовано. Повертаємось у головне меню.", reply_markup=get_main_menu())
 
 
-@router.callback_query(F.data == "nav_close")
-async def cb_close_inline_menu(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.clear()
-    try:
-        await callback.message.delete()
-    except TelegramBadRequest:
-        pass
-    await callback.answer()
-
-
 @router.message(F.text == "➕ Додати бажанку")
 async def start_add_item_menu(message: Message, state: FSMContext, db_path: str) -> None:
     await state.clear()
-    wishlists = await get_user_wishlists(db_path, message.from_user.id)
-    if not wishlists:
-        await message.answer(
-            "Спочатку створіть хоча б один вішліст, куди ми додамо бажанку:",
-            reply_markup=get_choose_wishlist_for_item_kb([]),
-        )
-        return
+    wl = await get_or_create_main_wishlist(
+        db_path, message.from_user.id, message.from_user.full_name
+    )
+    await state.update_data(wishlist_id=wl["id"])
+    await state.set_state(AddItemFSM.choose_mode)
 
     await message.answer(
-        "🎁 Оберіть вішліст, до якого хочете додати бажанку:",
-        reply_markup=get_choose_wishlist_for_item_kb(wishlists),
+        "➕ <b>Додавання бажанки у ваш вішліст</b>\n\n"
+        "Оберіть спосіб заповнення картки:",
+        reply_markup=get_add_mode_kb(wl["id"]),
     )
 
 
@@ -76,11 +82,11 @@ async def cb_select_wishlist_for_item(
         return
 
     await state.clear()
-    await state.update_data(wishlist_id=wl_id, wishlist_title=wl["title"])
+    await state.update_data(wishlist_id=wl_id)
     await state.set_state(AddItemFSM.choose_mode)
 
     text = (
-        f"➕ Додавання бажанки у список <b>«{escape(wl['title'])}»</b>.\n\n"
+        "➕ <b>Додавання бажанки у ваш вішліст</b>\n\n"
         "Оберіть спосіб заповнення картки:"
     )
     if callback.message.photo:
@@ -112,7 +118,7 @@ async def cb_mode_manual(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
-# --- ОБРОБКА КНОПКИ «⬅️ Назад» НА КОЖНОМУ КРОЦІ ---
+# --- ПОВЕРНЕННЯ НА ПОПЕРЕДНІЙ КРОК ---
 
 
 @router.message(AddItemFSM.url_input, F.text == "⬅️ Назад")
@@ -120,11 +126,10 @@ async def cb_mode_manual(callback: CallbackQuery, state: FSMContext) -> None:
 async def back_to_choose_mode(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
     wl_id = data["wishlist_id"]
-    wl_title = data["wishlist_title"]
     await state.set_state(AddItemFSM.choose_mode)
     await message.answer("Повертаємось до вибору способу:", reply_markup=get_main_menu())
     await message.answer(
-        f"➕ Додавання бажанки у список <b>«{escape(wl_title)}»</b>.\n\n"
+        "➕ <b>Додавання бажанки у ваш вішліст</b>\n\n"
         "Оберіть спосіб заповнення картки:",
         reply_markup=get_add_mode_kb(wl_id),
     )
@@ -180,6 +185,29 @@ async def back_from_comment(message: Message, state: FSMContext) -> None:
             "🔗 Вставте <b>посилання на магазин</b> (опціонально) або натисніть «Пропустити»:",
             reply_markup=get_skip_kb(),
         )
+
+
+@router.callback_query(AddItemFSM.category, F.data == "add_back_comment")
+async def back_from_category_to_comment(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AddItemFSM.comment)
+    await callback.message.answer(
+        "💬 Додайте <b>коментар</b> (розмір, колір, побажання) або натисніть «Пропустити»:",
+        reply_markup=get_skip_kb(),
+    )
+    await callback.answer()
+
+
+@router.message(AddItemFSM.custom_category, F.text == "⬅️ Назад")
+async def back_to_category_pick(message: Message, state: FSMContext, db_path: str) -> None:
+    data = await state.get_data()
+    existing = await get_wishlist_categories(db_path, data["wishlist_id"])
+    choices = _merge_categories(existing)
+    await state.update_data(cat_choices=choices)
+    await state.set_state(AddItemFSM.category)
+    await message.answer(
+        "🏷 Оберіть категорію або натисніть <b>«⏭ Без категорії»</b>:",
+        reply_markup=get_category_pick_kb(choices),
+    )
 
 
 # --- ОСНОВНІ КРОКИ ДОДАВАННЯ БАЖАНКИ ---
@@ -321,30 +349,95 @@ async def process_manual_url(message: Message, state: FSMContext) -> None:
 
 
 @router.message(AddItemFSM.comment)
-async def process_comment_and_save(
+async def process_comment_ask_category(
     message: Message, state: FSMContext, db_path: str
 ) -> None:
     comment = None if message.text == "⏭ Пропустити" else (message.text or "").strip()
+    await state.update_data(comment=comment)
+
     data = await state.get_data()
+    existing = await get_wishlist_categories(db_path, data["wishlist_id"])
+    choices = _merge_categories(existing)
+    await state.update_data(cat_choices=choices)
+    await state.set_state(AddItemFSM.category)
+    await message.answer(
+        "🏷 За бажанням оберіть категорію для цієї бажанки або натисніть <b>«⏭ Без категорії»</b>:",
+        reply_markup=get_category_pick_kb(choices),
+    )
+
+
+async def _finalize_item_save(
+    message: Message, state: FSMContext, db_path: str, category: str | None
+) -> None:
+    data = await state.get_data()
+    wl_id = data["wishlist_id"]
 
     await add_item(
         db_path=db_path,
-        wishlist_id=data["wishlist_id"],
+        wishlist_id=wl_id,
         title=data["title"],
+        category=category,
         price=data.get("price"),
         url=data.get("url"),
         photo_id=data.get("photo_id"),
-        comment=comment,
+        comment=data.get("comment"),
     )
-    wl_id = data["wishlist_id"]
-    wl_title = data["wishlist_title"]
     await state.clear()
 
+    all_items = await get_wishlist_items(db_path, wl_id)
+    cats = await get_wishlist_categories(db_path, wl_id)
+
+    cat_note = f" у категорію <b>«{escape(category)}»</b>" if category else ""
     await message.answer(
-        f"✅ Бажанку <b>«{escape(data['title'])}»</b> додано до списку <b>«{escape(wl_title)}»</b>!",
+        f"✅ Бажанку <b>«{escape(data['title'])}»</b> додано{cat_note}!",
         reply_markup=get_main_menu(),
     )
     await message.answer(
-        "Що робимо далі?",
-        reply_markup=get_wishlist_manage_kb(wl_id, 1),
+        f"🎁 <b>Ваш вішліст</b>\n📦 Усього бажанок: <b>{len(all_items)}</b>",
+        reply_markup=get_single_wishlist_kb(wl_id, len(all_items), cats),
     )
+
+
+@router.callback_query(AddItemFSM.category, F.data.startswith("pick_cat:"))
+async def cb_pick_category(
+    callback: CallbackQuery, state: FSMContext, db_path: str
+) -> None:
+    token = callback.data.split(":", 1)[1]
+    if token == "NONE":
+        await callback.answer()
+        await _finalize_item_save(callback.message, state, db_path, None)
+        return
+
+    if token == "CUSTOM":
+        await state.set_state(AddItemFSM.custom_category)
+        await callback.message.answer(
+            "✍️ Введіть назву категорії (наприклад: <i>Книги</i> або <i>Техніка</i>):",
+            reply_markup=get_step_back_kb(),
+        )
+        await callback.answer()
+        return
+
+    data = await state.get_data()
+    choices: list[str] = data.get("cat_choices") or SUGGESTED_CATEGORIES
+    category: str | None = None
+    try:
+        idx = int(token)
+        if 0 <= idx < len(choices):
+            category = choices[idx]
+    except ValueError:
+        pass
+
+    await callback.answer()
+    await _finalize_item_save(callback.message, state, db_path, category)
+
+
+@router.message(AddItemFSM.custom_category)
+async def process_custom_category(
+    message: Message, state: FSMContext, db_path: str
+) -> None:
+    cat = (message.text or "").strip()
+    if len(cat) < 2 or len(cat) > 40:
+        await message.answer("Назва категорії має містити від 2 до 40 символів. Спробуйте ще раз:")
+        return
+
+    await _finalize_item_save(message, state, db_path, cat)

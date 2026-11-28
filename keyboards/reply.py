@@ -4,7 +4,7 @@ from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
 def get_main_menu() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="🎁 Мої вішлісти"), KeyboardButton(text="➕ Додати бажанку")],
+            [KeyboardButton(text="🎁 Мій вішліст"), KeyboardButton(text="➕ Додати бажанку")],
             [KeyboardButton(text="👀 Списки друзів"), KeyboardButton(text="📅 Календар подій")],
         ],
         resize_keyboard=True,
