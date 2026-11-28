@@ -9,6 +9,11 @@ from aiogram.enums import ParseMode
 from config import load_config
 from db.database import init_db
 from handlers import register_all_routers
+from services.backup import (
+    configure_backup,
+    restore_db_from_telegram,
+    flush_backup,
+)
 from services.scheduler import setup_scheduler
 
 
@@ -40,12 +45,15 @@ async def main() -> None:
     )
 
     config = load_config()
-    await init_db(config.db_path)
-
     bot = Bot(
         token=config.bot_token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
+
+    await restore_db_from_telegram(bot, config.db_path, config.backup_chat_id)
+    await init_db(config.db_path)
+    configure_backup(bot, config.db_path, config.backup_chat_id)
+
     dp = Dispatcher()
     dp["db_path"] = config.db_path
     dp["config"] = config
@@ -66,6 +74,7 @@ async def main() -> None:
         await dp.start_polling(bot)
     finally:
         scheduler.shutdown(wait=False)
+        await flush_backup()
         if web_runner:
             await web_runner.cleanup()
 

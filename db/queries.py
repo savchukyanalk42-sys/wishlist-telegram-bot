@@ -2,6 +2,8 @@ import secrets
 from typing import Any
 import aiosqlite
 
+from services.backup import trigger_backup
+
 
 async def create_wishlist(db_path: str, owner_id: int, title: str) -> tuple[int, str]:
     async with aiosqlite.connect(db_path) as db:
@@ -18,7 +20,9 @@ async def create_wishlist(db_path: str, owner_id: int, title: str) -> tuple[int,
             (owner_id, title, share_code),
         )
         await db.commit()
-        return cursor.lastrowid, share_code
+        wl_id = cursor.lastrowid
+    trigger_backup()
+    return wl_id, share_code
 
 
 async def get_user_wishlists(db_path: str, owner_id: int) -> list[dict[str, Any]]:
@@ -58,6 +62,7 @@ async def delete_wishlist(db_path: str, wishlist_id: int, owner_id: int) -> None
             (wishlist_id, owner_id),
         )
         await db.commit()
+    trigger_backup()
 
 
 async def add_item(
@@ -78,7 +83,9 @@ async def add_item(
             (wishlist_id, title, price, url, photo_id, comment),
         )
         await db.commit()
-        return cursor.lastrowid
+        item_id = cursor.lastrowid
+    trigger_backup()
+    return item_id
 
 
 async def get_wishlist_items(db_path: str, wishlist_id: int) -> list[dict[str, Any]]:
@@ -111,6 +118,9 @@ async def delete_item(db_path: str, item_id: int) -> None:
         await db.execute("PRAGMA foreign_keys = ON;")
         await db.execute("DELETE FROM items WHERE id = ?", (item_id,))
         await db.commit()
+    trigger_backup()
+
+
 async def get_wishlist_by_code(db_path: str, share_code: str) -> dict[str, Any] | None:
     async with aiosqlite.connect(db_path) as db:
         db.row_factory = aiosqlite.Row
@@ -143,6 +153,7 @@ async def save_friend_wishlist(db_path: str, user_id: int, wishlist_id: int) -> 
             (user_id, wishlist_id),
         )
         await db.commit()
+    trigger_backup()
 
 
 async def get_saved_wishlists(db_path: str, user_id: int) -> list[dict[str, Any]]:
@@ -176,6 +187,7 @@ async def remove_saved_wishlist(db_path: str, user_id: int, wishlist_id: int) ->
             (user_id, wishlist_id),
         )
         await db.commit()
+    trigger_backup()
 
 
 async def get_wishlist_items_for_guest(db_path: str, wishlist_id: int) -> list[dict[str, Any]]:
@@ -211,9 +223,10 @@ async def book_item(db_path: str, item_id: int, booker_id: int) -> bool:
                 (item_id, booker_id),
             )
             await db.commit()
-            return True
         except aiosqlite.IntegrityError:
             return False
+    trigger_backup()
+    return True
 
 
 async def unbook_item(db_path: str, item_id: int, booker_id: int) -> bool:
@@ -223,7 +236,12 @@ async def unbook_item(db_path: str, item_id: int, booker_id: int) -> bool:
             (item_id, booker_id),
         )
         await db.commit()
-        return cursor.rowcount > 0    
+        deleted = cursor.rowcount > 0
+    if deleted:
+        trigger_backup()
+    return deleted
+
+
 async def get_item_with_owner(db_path: str, item_id: int) -> dict[str, Any] | None:
     async with aiosqlite.connect(db_path) as db:
         db.row_factory = aiosqlite.Row
@@ -257,7 +275,9 @@ async def create_anon_question(
             (item_id, asker_id, question),
         )
         await db.commit()
-        return cursor.lastrowid
+        q_id = cursor.lastrowid
+    trigger_backup()
+    return q_id
 
 
 async def get_anon_question_by_id(
@@ -288,6 +308,7 @@ async def get_anon_question_by_id(
         row = await cursor.fetchone()
         return dict(row) if row else None
 
+
 async def save_anon_answer(db_path: str, question_id: int, answer: str) -> None:
     async with aiosqlite.connect(db_path) as db:
         await db.execute(
@@ -298,7 +319,10 @@ async def save_anon_answer(db_path: str, question_id: int, answer: str) -> None:
             """,
             (answer, question_id),
         )
-        await db.commit()    
+        await db.commit()
+    trigger_backup()
+
+
 async def create_event(
     db_path: str,
     user_id: int,
@@ -316,7 +340,9 @@ async def create_event(
             (user_id, title, event_day, event_month, wishlist_id),
         )
         await db.commit()
-        return cursor.lastrowid
+        ev_id = cursor.lastrowid
+    trigger_backup()
+    return ev_id
 
 
 async def get_user_events(db_path: str, user_id: int) -> list[dict[str, Any]]:
@@ -351,6 +377,7 @@ async def delete_event(db_path: str, event_id: int, user_id: int) -> None:
             (event_id, user_id),
         )
         await db.commit()
+    trigger_backup()
 
 
 async def get_all_events_for_reminders(db_path: str) -> list[dict[str, Any]]:
