@@ -79,14 +79,16 @@ def get_choose_wishlist_for_item_kb(wishlists: list[dict[str, Any]]) -> InlineKe
             callback_data=f"add_to_wl:{wl['id']}",
         )
     builder.button(text="➕ Створити новий список", callback_data="wl_create")
+    builder.button(text="🔙 Назад", callback_data="nav_close")
     builder.adjust(1)
     return builder.as_markup()
 
 
-def get_add_mode_kb() -> InlineKeyboardMarkup:
+def get_add_mode_kb(wishlist_id: int) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.button(text="🔗 За посиланням (автозаповнення)", callback_data="add_mode:url")
     builder.button(text="✍️ Вручну (покроково)", callback_data="add_mode:manual")
+    builder.button(text="🔙 Назад до вішліста", callback_data=f"wl_open:{wishlist_id}")
     builder.adjust(1)
     return builder.as_markup()
 def get_saved_wishlists_kb(wishlists: list[dict[str, Any]]) -> InlineKeyboardMarkup:
@@ -197,6 +199,7 @@ def get_event_wishlist_link_kb(saved_wishlists: list[dict[str, Any]]) -> InlineK
             callback_data=f"ev_link_wl:{wl['id']}",
         )
     builder.button(text="⏭ Без прив'язки до вішліста", callback_data="ev_link_wl:none")
+    builder.button(text="🔙 Назад до вибору дати", callback_data="ev_back_date")
     builder.adjust(1)
     return builder.as_markup()
 

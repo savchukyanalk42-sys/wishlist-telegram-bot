@@ -5,8 +5,14 @@ import aiosqlite
 from services.backup import trigger_backup
 
 
-async def create_wishlist(db_path: str, owner_id: int, title: str) -> tuple[int, str]:
+async def create_wishlist(
+    db_path: str, owner_id: int, title: str, owner_name: str = "Користувач"
+) -> tuple[int, str]:
     async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            "INSERT OR IGNORE INTO users (user_id, full_name) VALUES (?, ?)",
+            (owner_id, owner_name),
+        )
         while True:
             share_code = secrets.token_urlsafe(6)
             cursor = await db.execute(
@@ -23,36 +29,6 @@ async def create_wishlist(db_path: str, owner_id: int, title: str) -> tuple[int,
         wl_id = cursor.lastrowid
     trigger_backup()
     return wl_id, share_code
-
-
-async def get_user_wishlists(db_path: str, owner_id: int) -> list[dict[str, Any]]:
-    async with aiosqlite.connect(db_path) as db:
-        db.row_factory = aiosqlite.Row
-        cursor = await db.execute(
-            """
-            SELECT w.id, w.title, w.share_code, COUNT(i.id) AS items_count
-            FROM wishlists w
-            LEFT JOIN items i ON i.wishlist_id = w.id
-            WHERE w.owner_id = ?
-            GROUP BY w.id
-            ORDER BY w.id DESC
-            """,
-            (owner_id,),
-        )
-        rows = await cursor.fetchall()
-        return [dict(row) for row in rows]
-
-
-async def get_wishlist_by_id(db_path: str, wishlist_id: int) -> dict[str, Any] | None:
-    async with aiosqlite.connect(db_path) as db:
-        db.row_factory = aiosqlite.Row
-        cursor = await db.execute(
-            "SELECT id, owner_id, title, share_code FROM wishlists WHERE id = ?",
-            (wishlist_id,),
-        )
-        row = await cursor.fetchone()
-        return dict(row) if row else None
-
 
 async def delete_wishlist(db_path: str, wishlist_id: int, owner_id: int) -> None:
     async with aiosqlite.connect(db_path) as db:
@@ -131,10 +107,10 @@ async def get_wishlist_by_code(db_path: str, share_code: str) -> dict[str, Any] 
                 w.owner_id,
                 w.title,
                 w.share_code,
-                u.full_name AS owner_name,
+                COALESCE(u.full_name, 'Власник вішліста') AS owner_name,
                 u.username AS owner_username
             FROM wishlists w
-            JOIN users u ON u.user_id = w.owner_id
+            LEFT JOIN users u ON u.user_id = w.owner_id
             WHERE w.share_code = ?
             """,
             (share_code,),
@@ -164,11 +140,11 @@ async def get_saved_wishlists(db_path: str, user_id: int) -> list[dict[str, Any]
             SELECT
                 w.id,
                 w.title,
-                u.full_name AS owner_name,
+                COALESCE(u.full_name, 'Друг') AS owner_name,
                 COUNT(i.id) AS items_count
             FROM saved_wishlists sw
             JOIN wishlists w ON w.id = sw.wishlist_id
-            JOIN users u ON u.user_id = w.owner_id
+            LEFT JOIN users u ON u.user_id = w.owner_id
             LEFT JOIN items i ON i.wishlist_id = w.id
             WHERE sw.user_id = ?
             GROUP BY w.id

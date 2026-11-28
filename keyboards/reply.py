@@ -19,11 +19,20 @@ def get_cancel_kb() -> ReplyKeyboardMarkup:
     )
 
 
+def get_step_back_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="⬅️ Назад"), KeyboardButton(text="❌ Скасувати")],
+        ],
+        resize_keyboard=True,
+    )
+
+
 def get_skip_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text="⏭ Пропустити")],
-            [KeyboardButton(text="❌ Скасувати")],
+            [KeyboardButton(text="⬅️ Назад"), KeyboardButton(text="❌ Скасувати")],
         ],
         resize_keyboard=True,
     )

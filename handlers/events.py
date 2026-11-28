@@ -96,10 +96,25 @@ async def process_event_title(message: Message, state: FSMContext) -> None:
     hint_date = (date.today() + timedelta(weeks=2)).strftime("%d.%m")
     await message.answer(
         f"📆 Введіть дату події у форматі <b>ДД.ММ</b> (наприклад, <code>18.10</code> або <code>{hint_date}</code> для тесту нагадування за 2 тижні):",
-        reply_markup=get_cancel_kb(),
+       reply_markup=get_step_back_kb(),
     )
 
-
+@router.message(AddEventFSM.date_input, F.text == "⬅️ Назад")
+async def back_to_event_title(message: Message, state: FSMContext) -> None:
+    await state.set_state(AddEventFSM.title)
+    await message.answer(
+        "✍️ Введіть назву події або ім'я іменинника:",
+        reply_markup=get_cancel_kb(),
+    )
+    
+@router.callback_query(AddEventFSM.wishlist_link, F.data == "ev_back_date")
+async def cb_back_to_event_date(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AddEventFSM.date_input)
+    await callback.message.answer(
+        "📆 Введіть нову дату події у форматі <b>ДД.ММ</b>:",
+        reply_markup=get_step_back_kb(),
+    )
+    await callback.answer()
 @router.message(AddEventFSM.date_input)
 async def process_event_date(
     message: Message, state: FSMContext, db_path: str

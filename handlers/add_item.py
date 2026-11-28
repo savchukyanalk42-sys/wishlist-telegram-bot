@@ -7,7 +7,7 @@ from aiogram.fsm.state import StatesGroup, State
 from aiogram.types import Message, CallbackQuery, BufferedInputFile
 
 from db.queries import get_user_wishlists, get_wishlist_by_id, add_item
-from keyboards.reply import get_main_menu, get_cancel_kb, get_skip_kb
+from keyboards.reply import get_main_menu, get_step_back_kb, get_skip_kb
 from keyboards.inline import (
     get_choose_wishlist_for_item_kb,
     get_add_mode_kb,
@@ -36,6 +36,16 @@ async def cancel_any_fsm(message: Message, state: FSMContext) -> None:
         await message.answer("Головне меню:", reply_markup=get_main_menu())
         return
     await message.answer("❌ Дію скасовано. Повертаємось у головне меню.", reply_markup=get_main_menu())
+
+
+@router.callback_query(F.data == "nav_close")
+async def cb_close_inline_menu(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    try:
+        await callback.message.delete()
+    except TelegramBadRequest:
+        pass
+    await callback.answer()
 
 
 @router.message(F.text == "➕ Додати бажанку")
@@ -69,11 +79,15 @@ async def cb_select_wishlist_for_item(
     await state.update_data(wishlist_id=wl_id, wishlist_title=wl["title"])
     await state.set_state(AddItemFSM.choose_mode)
 
-    await callback.message.answer(
+    text = (
         f"➕ Додавання бажанки у список <b>«{escape(wl['title'])}»</b>.\n\n"
-        "Оберіть спосіб заповнення картки:",
-        reply_markup=get_add_mode_kb(),
+        "Оберіть спосіб заповнення картки:"
     )
+    if callback.message.photo:
+        await callback.message.answer(text, reply_markup=get_add_mode_kb(wl_id))
+        await callback.message.delete()
+    else:
+        await callback.message.edit_text(text, reply_markup=get_add_mode_kb(wl_id))
     await callback.answer()
 
 
@@ -82,7 +96,7 @@ async def cb_mode_url(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(AddItemFSM.url_input)
     await callback.message.answer(
         "🔗 Надішліть посилання (або поділіться товаром із додатка магазину):",
-        reply_markup=get_cancel_kb(),
+        reply_markup=get_step_back_kb(),
     )
     await callback.answer()
 
@@ -93,9 +107,82 @@ async def cb_mode_manual(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(AddItemFSM.title)
     await callback.message.answer(
         "✍️ Введіть назву бажаного подарунка:",
-        reply_markup=get_cancel_kb(),
+        reply_markup=get_step_back_kb(),
     )
     await callback.answer()
+
+
+# --- ОБРОБКА КНОПКИ «⬅️ Назад» НА КОЖНОМУ КРОЦІ ---
+
+
+@router.message(AddItemFSM.url_input, F.text == "⬅️ Назад")
+@router.message(AddItemFSM.title, F.text == "⬅️ Назад")
+async def back_to_choose_mode(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    wl_id = data["wishlist_id"]
+    wl_title = data["wishlist_title"]
+    await state.set_state(AddItemFSM.choose_mode)
+    await message.answer("Повертаємось до вибору способу:", reply_markup=get_main_menu())
+    await message.answer(
+        f"➕ Додавання бажанки у список <b>«{escape(wl_title)}»</b>.\n\n"
+        "Оберіть спосіб заповнення картки:",
+        reply_markup=get_add_mode_kb(wl_id),
+    )
+
+
+@router.message(AddItemFSM.photo, F.text == "⬅️ Назад")
+async def back_to_title(message: Message, state: FSMContext) -> None:
+    await state.set_state(AddItemFSM.title)
+    await message.answer(
+        "✍️ Введіть назву бажаного подарунка:",
+        reply_markup=get_step_back_kb(),
+    )
+
+
+@router.message(AddItemFSM.price, F.text == "⬅️ Назад")
+async def back_from_price(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    if data.get("flow") == "opengraph":
+        await state.set_state(AddItemFSM.url_input)
+        await message.answer(
+            "🔗 Надішліть нове посилання на товар:",
+            reply_markup=get_step_back_kb(),
+        )
+    else:
+        await state.set_state(AddItemFSM.photo)
+        await message.answer(
+            "🖼 Надішліть <b>фото товару</b> або натисніть «Пропустити»:",
+            reply_markup=get_skip_kb(),
+        )
+
+
+@router.message(AddItemFSM.manual_url, F.text == "⬅️ Назад")
+async def back_to_price_from_url(message: Message, state: FSMContext) -> None:
+    await state.set_state(AddItemFSM.price)
+    await message.answer(
+        "💰 Вкажіть <b>орієнтовну ціну</b> (або натисніть «Пропустити»):",
+        reply_markup=get_skip_kb(),
+    )
+
+
+@router.message(AddItemFSM.comment, F.text == "⬅️ Назад")
+async def back_from_comment(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    if data.get("flow") == "opengraph":
+        await state.set_state(AddItemFSM.price)
+        await message.answer(
+            "💰 Вкажіть <b>орієнтовну ціну</b> (або натисніть «Пропустити»):",
+            reply_markup=get_skip_kb(),
+        )
+    else:
+        await state.set_state(AddItemFSM.manual_url)
+        await message.answer(
+            "🔗 Вставте <b>посилання на магазин</b> (опціонально) або натисніть «Пропустити»:",
+            reply_markup=get_skip_kb(),
+        )
+
+
+# --- ОСНОВНІ КРОКИ ДОДАВАННЯ БАЖАНКИ ---
 
 
 @router.message(AddItemFSM.url_input)
@@ -118,7 +205,7 @@ async def process_opengraph_url(message: Message, state: FSMContext) -> None:
         await message.answer(
             "⚠️ Сайт заблокував автоматичне зчитування або не містить OpenGraph-тегів.\n"
             "Посилання збережено! Введіть <b>назву товару</b> вручну:",
-            reply_markup=get_cancel_kb(),
+            reply_markup=get_step_back_kb(),
         )
         return
 

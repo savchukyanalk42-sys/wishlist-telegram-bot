@@ -139,7 +139,9 @@ async def process_wishlist_title(message: Message, state: FSMContext, db_path: s
         await message.answer("Назва має містити від 2 до 60 символів. Спробуйте ще раз:")
         return
 
-    wl_id, _ = await create_wishlist(db_path, message.from_user.id, title)
+    wl_id, _ = await create_wishlist(
+    db_path, message.from_user.id, title, message.from_user.full_name
+)
     await state.clear()
 
     await message.answer(
