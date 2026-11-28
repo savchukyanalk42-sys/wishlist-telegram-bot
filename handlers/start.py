@@ -8,7 +8,7 @@ from db.queries import (
     get_wishlist_by_code,
     save_friend_wishlist,
     get_wishlist_items,
-    get_wishlist_categories,
+    get_wishlist_category_counts,
 )
 from keyboards.reply import get_main_menu
 from keyboards.inline import get_single_wishlist_kb
@@ -47,22 +47,16 @@ async def cmd_start(message: Message, command: CommandObject, db_path: str) -> N
         wishlist = await get_wishlist_by_code(db_path, share_code)
 
         if not wishlist:
-            await message.answer(
-                "⚠️ Вішліст за цим посиланням не знайдено.",
-                reply_markup=get_main_menu(),
-            )
+            await message.answer("⚠️ Вішліст за цим посиланням не знайдено.", reply_markup=get_main_menu())
             return
 
         if wishlist["owner_id"] == user.id:
             items = await get_wishlist_items(db_path, wishlist["id"])
-            cats = await get_wishlist_categories(db_path, wishlist["id"])
-            await message.answer(
-                "👋 Це ваш власний вішліст.",
-                reply_markup=get_main_menu(),
-            )
+            cat_counts, uncat_cnt = await get_wishlist_category_counts(db_path, wishlist["id"])
+            await message.answer("👋 Це ваш власний вішліст.", reply_markup=get_main_menu())
             await message.answer(
                 f"🎁 <b>Ваш вішліст</b>\n📦 Усього бажанок: <b>{len(items)}</b>",
-                reply_markup=get_single_wishlist_kb(wishlist["id"], len(items), cats),
+                reply_markup=get_single_wishlist_kb(wishlist["id"], len(items), cat_counts, uncat_cnt),
             )
             if items:
                 preview_kb = InlineKeyboardMarkup(
@@ -75,10 +69,7 @@ async def cmd_start(message: Message, command: CommandObject, db_path: str) -> N
                         ]
                     ]
                 )
-                await message.answer(
-                    "Хочете перевірити, як вішліст бачать друзі?",
-                    reply_markup=preview_kb,
-                )
+                await message.answer("Хочете перевірити, як вішліст бачать друзі?", reply_markup=preview_kb)
             return
 
         await save_friend_wishlist(db_path, user.id, wishlist["id"])

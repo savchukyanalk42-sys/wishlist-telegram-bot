@@ -10,28 +10,34 @@ from db.queries import (
     remove_saved_wishlist,
     get_wishlist_items_for_guest,
     get_wishlist_categories,
+    get_wishlist_category_counts,
     book_item,
     unbook_item,
 )
 from keyboards.inline import (
     get_saved_wishlists_kb,
     get_guest_categories_kb,
+    get_guest_items_list_kb,
     get_guest_card_kb,
 )
 
 router = Router(name="guest")
 
 
-def _resolve_category(categories: list[str], cat_token: str) -> tuple[str | None, str]:
-    if cat_token == "ALL":
-        return None, "ALL"
-    try:
-        idx = int(cat_token)
-        if 0 <= idx < len(categories):
-            return categories[idx], str(idx)
-    except ValueError:
-        pass
-    return None, "ALL"
+def _resolve_category_filter(
+    categories: list[str], cat_token: str
+) -> tuple[str | None, bool, str, str]:
+    if cat_token == "NONE":
+        return None, True, "NONE", "📋 <b>Без категорії</b>"
+    if cat_token != "ALL":
+        try:
+            idx = int(cat_token)
+            if 0 <= idx < len(categories):
+                cat_name = categories[idx]
+                return cat_name, False, str(idx), f"🏷 Категорія: <b>{escape(cat_name)}</b>"
+        except ValueError:
+            pass
+    return None, False, "ALL", "👀 <b>Усі бажанки</b>"
 
 
 def format_guest_item_caption(item: dict, owner_name: str, current_user_id: int) -> str:
@@ -73,51 +79,22 @@ async def send_guest_wishlist_entry(
     message: Message, db_path: str, wishlist: dict, current_user_id: int
 ) -> None:
     all_items = await get_wishlist_items_for_guest(db_path, wishlist["id"])
-    categories = await get_wishlist_categories(db_path, wishlist["id"])
+    cat_counts, uncat_cnt = await get_wishlist_category_counts(db_path, wishlist["id"])
     owner_name = await _resolve_owner_name(db_path, wishlist, current_user_id)
     is_owner = wishlist["owner_id"] == current_user_id
 
     if not all_items:
         await message.answer(
-            f"👤 <b>Вішліст: {escape(owner_name)}</b>\n\n"
-            "У цьому списку поки немає жодної бажанки.",
+            f"👤 <b>Вішліст: {escape(owner_name)}</b>\n\nУ цьому списку поки немає жодної бажанки.",
         )
         return
 
-    if not categories:
-        item = all_items[0]
-        caption = format_guest_item_caption(item, owner_name, current_user_id)
-        kb = get_guest_card_kb(
-            wishlist_id=wishlist["id"],
-            item_id=item["id"],
-            cat_token="ALL",
-            index=0,
-            total=len(all_items),
-            booker_id=item.get("booker_id"),
-            current_user_id=current_user_id,
-            is_owner=is_owner,
-            has_categories=False,
-        )
-        if item.get("photo_id"):
-            try:
-                await message.answer_photo(
-                    photo=item["photo_id"], caption=caption, reply_markup=kb
-                )
-                return
-            except TelegramBadRequest:
-                pass
-        await message.answer(text=caption, reply_markup=kb)
-        return
-
-    text = (
-        f"👤 <b>Вішліст: {escape(owner_name)}</b>\n"
-        f"📦 Усього бажанок: <b>{len(all_items)}</b>\n"
-        "Оберіть категорію для перегляду:"
-    )
+    hint = "Оберіть категорію або відкрийте список бажанок:" if cat_counts else "Оберіть дію нижче:"
+    text = f"👤 <b>Вішліст: {escape(owner_name)}</b>\n📦 Усього бажанок: <b>{len(all_items)}</b>\n{hint}"
     await message.answer(
         text,
         reply_markup=get_guest_categories_kb(
-            wishlist["id"], len(all_items), categories, is_owner=is_owner
+            wishlist["id"], len(all_items), cat_counts, uncat_cnt, is_owner=is_owner
         ),
     )
 
@@ -130,7 +107,6 @@ async def _render_guest_card(
     cat_token: str,
     index: int,
     total: int,
-    has_categories: bool,
 ) -> None:
     current_user_id = callback.from_user.id
     is_owner = wishlist["owner_id"] == current_user_id
@@ -145,7 +121,6 @@ async def _render_guest_card(
         booker_id=item.get("booker_id"),
         current_user_id=current_user_id,
         is_owner=is_owner,
-        has_categories=has_categories,
     )
     photo_id = item.get("photo_id")
 
@@ -161,11 +136,7 @@ async def _render_guest_card(
                 pass
         else:
             try:
-                await callback.message.answer_photo(
-                    photo=photo_id,
-                    caption=caption,
-                    reply_markup=kb,
-                )
+                await callback.message.answer_photo(photo=photo_id, caption=caption, reply_markup=kb)
                 await callback.message.delete()
                 return
             except TelegramBadRequest:
@@ -228,7 +199,7 @@ async def cb_guest_categories(callback: CallbackQuery, db_path: str) -> None:
         return
 
     all_items = await get_wishlist_items_for_guest(db_path, wl_id)
-    categories = await get_wishlist_categories(db_path, wl_id)
+    cat_counts, uncat_cnt = await get_wishlist_category_counts(db_path, wl_id)
     owner_name = await _resolve_owner_name(db_path, wl, callback.from_user.id)
     is_owner = wl["owner_id"] == callback.from_user.id
 
@@ -236,19 +207,44 @@ async def cb_guest_categories(callback: CallbackQuery, db_path: str) -> None:
         await callback.answer("У цьому вішлісті поки немає бажанок.", show_alert=True)
         return
 
-    if not categories:
-        await _render_guest_card(
-            callback, all_items[0], wl, owner_name, "ALL", 0, len(all_items), False
-        )
-        await callback.answer()
+    hint = "Оберіть категорію або відкрийте список бажанок:" if cat_counts else "Оберіть дію нижче:"
+    text = f"👤 <b>Вішліст: {escape(owner_name)}</b>\n📦 Усього бажанок: <b>{len(all_items)}</b>\n{hint}"
+    kb = get_guest_categories_kb(wl_id, len(all_items), cat_counts, uncat_cnt, is_owner=is_owner)
+
+    if callback.message.photo:
+        await callback.message.answer(text, reply_markup=kb)
+        await callback.message.delete()
+    else:
+        await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("guest_list_items:"))
+async def cb_guest_items_list(callback: CallbackQuery, db_path: str) -> None:
+    _, wl_id_str, cat_token = callback.data.split(":")
+    wl_id = int(wl_id_str)
+
+    wl = await get_wishlist_by_id(db_path, wl_id)
+    if not wl:
+        await callback.answer("Вішліст не знайдено.", show_alert=True)
         return
 
-    text = (
-        f"👤 <b>Вішліст: {escape(owner_name)}</b>\n"
-        f"📦 Усього бажанок: <b>{len(all_items)}</b>\n"
-        "Оберіть категорію для перегляду:"
+    categories = await get_wishlist_categories(db_path, wl_id)
+    category, only_uncat, safe_token, header = _resolve_category_filter(categories, cat_token)
+    items = await get_wishlist_items_for_guest(
+        db_path, wl_id, category=category, only_uncategorized=only_uncat
     )
-    kb = get_guest_categories_kb(wl_id, len(all_items), categories, is_owner=is_owner)
+    if not items:
+        await callback.answer("У цій категорії поки немає бажанок.", show_alert=True)
+        return
+
+    owner_name = await _resolve_owner_name(db_path, wl, callback.from_user.id)
+    text = (
+        f"👤 Вішліст: <b>{escape(owner_name)}</b>\n"
+        f"{header} ({len(items)})\n"
+        "Оберіть бажанку зі списку:"
+    )
+    kb = get_guest_items_list_kb(wl_id, safe_token, items, callback.from_user.id)
 
     if callback.message.photo:
         await callback.message.answer(text, reply_markup=kb)
@@ -269,24 +265,17 @@ async def cb_open_guest_wishlist(callback: CallbackQuery, db_path: str) -> None:
         return
 
     categories = await get_wishlist_categories(db_path, wl_id)
-    category, safe_token = _resolve_category(categories, cat_token)
-    items = await get_wishlist_items_for_guest(db_path, wl_id, category=category)
+    category, only_uncat, safe_token, _ = _resolve_category_filter(categories, cat_token)
+    items = await get_wishlist_items_for_guest(
+        db_path, wl_id, category=category, only_uncategorized=only_uncat
+    )
     if not items:
         await callback.answer("У цій категорії поки немає бажанок.", show_alert=True)
         return
 
     owner_name = await _resolve_owner_name(db_path, wl, callback.from_user.id)
     index = index % len(items)
-    await _render_guest_card(
-        callback,
-        items[index],
-        wl,
-        owner_name,
-        safe_token,
-        index,
-        len(items),
-        bool(categories),
-    )
+    await _render_guest_card(callback, items[index], wl, owner_name, safe_token, index, len(items))
     await callback.answer()
 
 
@@ -302,8 +291,10 @@ async def cb_toggle_booking(callback: CallbackQuery, db_path: str) -> None:
         return
 
     categories = await get_wishlist_categories(db_path, wl_id)
-    category, safe_token = _resolve_category(categories, cat_token)
-    items = await get_wishlist_items_for_guest(db_path, wl_id, category=category)
+    category, only_uncat, safe_token, _ = _resolve_category_filter(categories, cat_token)
+    items = await get_wishlist_items_for_guest(
+        db_path, wl_id, category=category, only_uncategorized=only_uncat
+    )
     target = next((it for it in items if it["id"] == item_id), None)
     if not target:
         await callback.answer("Цей товар уже видалено.", show_alert=True)
@@ -312,10 +303,11 @@ async def cb_toggle_booking(callback: CallbackQuery, db_path: str) -> None:
     current_booker = target.get("booker_id")
     if current_booker is None:
         ok = await book_item(db_path, item_id, user_id)
-        if ok:
-            alert_text = "🎁 Подарунок таємно заброньовано за вами!"
-        else:
-            alert_text = "⚠️ Хтось щойно встиг забронювати цей подарунок раніше!"
+        alert_text = (
+            "🎁 Подарунок таємно заброньовано за вами!"
+            if ok
+            else "⚠️ Хтось щойно встиг забронювати цей подарунок раніше!"
+        )
     elif current_booker == user_id:
         await unbook_item(db_path, item_id, user_id)
         alert_text = "❌ Вашу бронь знято."
@@ -323,7 +315,9 @@ async def cb_toggle_booking(callback: CallbackQuery, db_path: str) -> None:
         await callback.answer("🔒 Цей подарунок уже заброньовано іншим гостем.", show_alert=True)
         return
 
-    refreshed_items = await get_wishlist_items_for_guest(db_path, wl_id, category=category)
+    refreshed_items = await get_wishlist_items_for_guest(
+        db_path, wl_id, category=category, only_uncategorized=only_uncat
+    )
     if not refreshed_items:
         await callback.answer(alert_text, show_alert=True)
         return
@@ -331,14 +325,7 @@ async def cb_toggle_booking(callback: CallbackQuery, db_path: str) -> None:
     owner_name = await _resolve_owner_name(db_path, wl, user_id)
     index = index % len(refreshed_items)
     await _render_guest_card(
-        callback,
-        refreshed_items[index],
-        wl,
-        owner_name,
-        safe_token,
-        index,
-        len(refreshed_items),
-        bool(categories),
+        callback, refreshed_items[index], wl, owner_name, safe_token, index, len(refreshed_items)
     )
     await callback.answer(alert_text, show_alert=True)
 

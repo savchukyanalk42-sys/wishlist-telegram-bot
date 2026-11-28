@@ -2,6 +2,7 @@ from html import escape
 from aiogram import Router, F, Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import StatesGroup, State
 from aiogram.types import Message, CallbackQuery, InputMediaPhoto
 from aiogram.utils.deep_linking import create_start_link
 
@@ -10,26 +11,55 @@ from db.queries import (
     get_wishlist_by_id,
     get_wishlist_items,
     get_wishlist_categories,
+    get_wishlist_category_counts,
+    get_item_by_id,
+    update_item_field,
     delete_item,
 )
+from keyboards.reply import get_main_menu, get_step_back_kb, get_edit_clear_kb
 from keyboards.inline import (
     get_single_wishlist_kb,
+    get_owner_items_list_kb,
     get_owner_card_kb,
+    get_edit_item_fields_kb,
+    get_edit_category_pick_kb,
 )
+from services.parser import extract_url
 
 router = Router(name="wishlists")
 
 
-def _resolve_category(categories: list[str], cat_token: str) -> tuple[str | None, str]:
-    if cat_token == "ALL":
-        return None, "ALL"
-    try:
-        idx = int(cat_token)
-        if 0 <= idx < len(categories):
-            return categories[idx], str(idx)
-    except ValueError:
-        pass
-    return None, "ALL"
+class EditItemFSM(StatesGroup):
+    choose_field = State()
+    waiting_value = State()
+    choose_category = State()
+    custom_category = State()
+
+
+def _resolve_category_filter(
+    categories: list[str], cat_token: str
+) -> tuple[str | None, bool, str, str]:
+    if cat_token == "NONE":
+        return None, True, "NONE", "📋 <b>Без категорії</b>"
+    if cat_token != "ALL":
+        try:
+            idx = int(cat_token)
+            if 0 <= idx < len(categories):
+                cat_name = categories[idx]
+                return cat_name, False, str(idx), f"🏷 Категорія: <b>{escape(cat_name)}</b>"
+        except ValueError:
+            pass
+    return None, False, "ALL", "👀 <b>Усі бажанки</b>"
+
+
+def _resolve_token_after_category_change(
+    categories: list[str], old_token: str, new_category: str | None
+) -> str:
+    if old_token == "ALL":
+        return "ALL"
+    if new_category and new_category in categories:
+        return str(categories.index(new_category))
+    return "NONE"
 
 
 def format_owner_item_caption(item: dict) -> str:
@@ -47,13 +77,33 @@ def format_owner_item_caption(item: dict) -> str:
     return "\n".join(lines)
 
 
+async def _send_owner_card_message(
+    message: Message, item: dict, wl_id: int, cat_token: str, index: int, total: int
+) -> None:
+    caption = format_owner_item_caption(item)
+    kb = get_owner_card_kb(wl_id, item["id"], cat_token, index, total)
+    if item.get("photo_id"):
+        try:
+            await message.answer_photo(photo=item["photo_id"], caption=caption, reply_markup=kb)
+            return
+        except TelegramBadRequest:
+            pass
+    await message.answer(text=caption, reply_markup=kb)
+
+
+async def _send_edit_menu_message(message: Message, item: dict, prompt: str, kb) -> None:
+    caption = f"{format_owner_item_caption(item)}\n\n{prompt}"
+    if item.get("photo_id"):
+        try:
+            await message.answer_photo(photo=item["photo_id"], caption=caption, reply_markup=kb)
+            return
+        except TelegramBadRequest:
+            pass
+    await message.answer(text=caption, reply_markup=kb)
+
+
 async def _render_owner_card(
-    callback: CallbackQuery,
-    item: dict,
-    wl_id: int,
-    cat_token: str,
-    index: int,
-    total: int,
+    callback: CallbackQuery, item: dict, wl_id: int, cat_token: str, index: int, total: int
 ) -> None:
     caption = format_owner_item_caption(item)
     kb = get_owner_card_kb(wl_id, item["id"], cat_token, index, total)
@@ -71,11 +121,7 @@ async def _render_owner_card(
                 pass
         else:
             try:
-                await callback.message.answer_photo(
-                    photo=photo_id,
-                    caption=caption,
-                    reply_markup=kb,
-                )
+                await callback.message.answer_photo(photo=photo_id, caption=caption, reply_markup=kb)
                 await callback.message.delete()
                 return
             except TelegramBadRequest:
@@ -97,34 +143,29 @@ async def _render_owner_card(
 
 def _build_wishlist_overview_text(items_count: int, has_categories: bool) -> str:
     hint = (
-        "Оберіть категорію для перегляду або додайте нову бажанку:"
+        "Оберіть категорію або відкрийте список бажанок:"
         if has_categories
         else "Оберіть дію нижче:"
     )
-    return (
-        f"🎁 <b>Ваш вішліст</b>\n"
-        f"📦 Усього бажанок: <b>{items_count}</b>\n"
-        f"{hint}"
-    )
+    return f"🎁 <b>Ваш вішліст</b>\n📦 Усього бажанок: <b>{items_count}</b>\n{hint}"
 
 
 @router.message(F.text.in_({"🎁 Мій вішліст", "🎁 Мої вішлісти"}))
 async def show_my_wishlist(message: Message, state: FSMContext, db_path: str) -> None:
     await state.clear()
-    wl = await get_or_create_main_wishlist(
-        db_path, message.from_user.id, message.from_user.full_name
-    )
+    wl = await get_or_create_main_wishlist(db_path, message.from_user.id, message.from_user.full_name)
     items = await get_wishlist_items(db_path, wl["id"])
-    categories = await get_wishlist_categories(db_path, wl["id"])
+    cat_counts, uncategorized_count = await get_wishlist_category_counts(db_path, wl["id"])
 
     await message.answer(
-        _build_wishlist_overview_text(len(items), bool(categories)),
-        reply_markup=get_single_wishlist_kb(wl["id"], len(items), categories),
+        _build_wishlist_overview_text(len(items), bool(cat_counts)),
+        reply_markup=get_single_wishlist_kb(wl["id"], len(items), cat_counts, uncategorized_count),
     )
 
 
 @router.callback_query(F.data.startswith("wl_open:"))
-async def cb_open_wishlist(callback: CallbackQuery, db_path: str) -> None:
+async def cb_open_wishlist(callback: CallbackQuery, state: FSMContext, db_path: str) -> None:
+    await state.clear()
     wl_id = int(callback.data.split(":")[1])
     wl = await get_wishlist_by_id(db_path, wl_id)
     if not wl or wl["owner_id"] != callback.from_user.id:
@@ -132,9 +173,9 @@ async def cb_open_wishlist(callback: CallbackQuery, db_path: str) -> None:
         return
 
     items = await get_wishlist_items(db_path, wl_id)
-    categories = await get_wishlist_categories(db_path, wl_id)
-    text = _build_wishlist_overview_text(len(items), bool(categories))
-    kb = get_single_wishlist_kb(wl_id, len(items), categories)
+    cat_counts, uncategorized_count = await get_wishlist_category_counts(db_path, wl_id)
+    text = _build_wishlist_overview_text(len(items), bool(cat_counts))
+    kb = get_single_wishlist_kb(wl_id, len(items), cat_counts, uncategorized_count)
 
     if callback.message.photo:
         await callback.message.answer(text, reply_markup=kb)
@@ -161,8 +202,42 @@ async def cb_share_wishlist(callback: CallbackQuery, bot: Bot, db_path: str) -> 
     await callback.answer()
 
 
+@router.callback_query(F.data.startswith("wl_list:"))
+async def cb_show_owner_items_list(
+    callback: CallbackQuery, state: FSMContext, db_path: str
+) -> None:
+    await state.clear()
+    _, wl_id_str, cat_token = callback.data.split(":")
+    wl_id = int(wl_id_str)
+
+    wl = await get_wishlist_by_id(db_path, wl_id)
+    if not wl or wl["owner_id"] != callback.from_user.id:
+        await callback.answer("Доступ заборонено.", show_alert=True)
+        return
+
+    categories = await get_wishlist_categories(db_path, wl_id)
+    category, only_uncat, safe_token, header = _resolve_category_filter(categories, cat_token)
+    items = await get_wishlist_items(db_path, wl_id, category=category, only_uncategorized=only_uncat)
+    if not items:
+        await callback.answer("У цій категорії поки немає бажанок.", show_alert=True)
+        return
+
+    text = f"{header} ({len(items)})\nОберіть бажанку зі списку:"
+    kb = get_owner_items_list_kb(wl_id, safe_token, items)
+
+    if callback.message.photo:
+        await callback.message.answer(text, reply_markup=kb)
+        await callback.message.delete()
+    else:
+        await callback.message.edit_text(text, reply_markup=kb)
+    await callback.answer()
+
+
 @router.callback_query(F.data.startswith("wl_cards:"))
-async def cb_show_owner_cards(callback: CallbackQuery, db_path: str) -> None:
+async def cb_show_owner_cards(
+    callback: CallbackQuery, state: FSMContext, db_path: str
+) -> None:
+    await state.clear()
     _, wl_id_str, cat_token, idx_str = callback.data.split(":")
     wl_id, index = int(wl_id_str), int(idx_str)
 
@@ -172,8 +247,8 @@ async def cb_show_owner_cards(callback: CallbackQuery, db_path: str) -> None:
         return
 
     categories = await get_wishlist_categories(db_path, wl_id)
-    category, safe_token = _resolve_category(categories, cat_token)
-    items = await get_wishlist_items(db_path, wl_id, category=category)
+    category, only_uncat, safe_token, _ = _resolve_category_filter(categories, cat_token)
+    items = await get_wishlist_items(db_path, wl_id, category=category, only_uncategorized=only_uncat)
     if not items:
         await callback.answer("У цій категорії поки немає бажанок.", show_alert=True)
         return
@@ -184,7 +259,10 @@ async def cb_show_owner_cards(callback: CallbackQuery, db_path: str) -> None:
 
 
 @router.callback_query(F.data.startswith("item_del:"))
-async def cb_delete_item(callback: CallbackQuery, db_path: str) -> None:
+async def cb_delete_item(
+    callback: CallbackQuery, state: FSMContext, db_path: str
+) -> None:
+    await state.clear()
     _, wl_id_str, item_id_str, cat_token, idx_str = callback.data.split(":")
     wl_id, item_id, index = int(wl_id_str), int(item_id_str), int(idx_str)
 
@@ -194,13 +272,16 @@ async def cb_delete_item(callback: CallbackQuery, db_path: str) -> None:
         return
 
     old_categories = await get_wishlist_categories(db_path, wl_id)
-    target_category, _ = _resolve_category(old_categories, cat_token)
+    target_category, only_uncat, _, _ = _resolve_category_filter(old_categories, cat_token)
 
     await delete_item(db_path, item_id)
     await callback.answer("Бажанку видалено 🗑")
 
     new_categories = await get_wishlist_categories(db_path, wl_id)
-    if target_category and target_category in new_categories:
+    if only_uncat:
+        safe_token = "NONE"
+        items = await get_wishlist_items(db_path, wl_id, only_uncategorized=True)
+    elif target_category and target_category in new_categories:
         safe_token = str(new_categories.index(target_category))
         items = await get_wishlist_items(db_path, wl_id, category=target_category)
     else:
@@ -208,8 +289,10 @@ async def cb_delete_item(callback: CallbackQuery, db_path: str) -> None:
         items = await get_wishlist_items(db_path, wl_id)
 
     if not items:
-        text = _build_wishlist_overview_text(0, False)
-        kb = get_single_wishlist_kb(wl_id, 0, [])
+        all_items = await get_wishlist_items(db_path, wl_id)
+        cat_counts, uncat_cnt = await get_wishlist_category_counts(db_path, wl_id)
+        text = _build_wishlist_overview_text(len(all_items), bool(cat_counts))
+        kb = get_single_wishlist_kb(wl_id, len(all_items), cat_counts, uncat_cnt)
         if callback.message.photo:
             await callback.message.answer(text, reply_markup=kb)
             await callback.message.delete()
@@ -219,6 +302,256 @@ async def cb_delete_item(callback: CallbackQuery, db_path: str) -> None:
 
     new_index = index % len(items)
     await _render_owner_card(callback, items[new_index], wl_id, safe_token, new_index, len(items))
+
+
+# --- РЕДАГУВАННЯ БАЖАНКИ ---
+
+
+@router.callback_query(F.data.startswith("item_edit:"))
+async def cb_start_edit_item(
+    callback: CallbackQuery, state: FSMContext, db_path: str
+) -> None:
+    _, wl_id_str, item_id_str, cat_token, idx_str = callback.data.split(":")
+    wl_id, item_id, index = int(wl_id_str), int(item_id_str), int(idx_str)
+
+    wl = await get_wishlist_by_id(db_path, wl_id)
+    if not wl or wl["owner_id"] != callback.from_user.id:
+        await callback.answer("Доступ заборонено.", show_alert=True)
+        return
+
+    item = await get_item_by_id(db_path, item_id)
+    if not item or item["wishlist_id"] != wl_id:
+        await callback.answer("Бажанку не знайдено.", show_alert=True)
+        return
+
+    await state.clear()
+    await state.update_data(wishlist_id=wl_id, item_id=item_id, cat_token=cat_token, index=index)
+    await state.set_state(EditItemFSM.choose_field)
+
+    edit_caption = f"{format_owner_item_caption(item)}\n\n✏️ <b>Оберіть, що саме хочете змінити:</b>"
+    if callback.message.photo:
+        await callback.message.edit_caption(caption=edit_caption, reply_markup=get_edit_item_fields_kb())
+    else:
+        await callback.message.edit_text(text=edit_caption, reply_markup=get_edit_item_fields_kb())
+    await callback.answer()
+
+
+@router.callback_query(EditItemFSM.choose_field, F.data == "edit_back_card")
+async def cb_edit_back_to_card(
+    callback: CallbackQuery, state: FSMContext, db_path: str
+) -> None:
+    data = await state.get_data()
+    wl_id, item_id, cat_token, index = data["wishlist_id"], data["item_id"], data["cat_token"], data["index"]
+    await state.clear()
+
+    categories = await get_wishlist_categories(db_path, wl_id)
+    category, only_uncat, safe_token, _ = _resolve_category_filter(categories, cat_token)
+    items = await get_wishlist_items(db_path, wl_id, category=category, only_uncategorized=only_uncat)
+    if not items:
+        items = await get_wishlist_items(db_path, wl_id)
+        safe_token = "ALL"
+
+    if not items:
+        await callback.answer("Бажанку не знайдено.", show_alert=True)
+        return
+
+    found_idx = next((i for i, it in enumerate(items) if it["id"] == item_id), index % len(items))
+    await _render_owner_card(callback, items[found_idx], wl_id, safe_token, found_idx, len(items))
+    await callback.answer()
+
+
+@router.callback_query(EditItemFSM.choose_field, F.data.startswith("edit_field:"))
+async def cb_edit_choose_field(
+    callback: CallbackQuery, state: FSMContext, db_path: str
+) -> None:
+    field = callback.data.split(":")[1]
+    data = await state.get_data()
+    wl_id = data["wishlist_id"]
+
+    if field == "category":
+        existing = await get_wishlist_categories(db_path, wl_id)
+        await state.update_data(cat_choices=existing)
+        await state.set_state(EditItemFSM.choose_category)
+        await callback.message.edit_reply_markup(reply_markup=get_edit_category_pick_kb(existing))
+        await callback.answer()
+        return
+
+    await state.update_data(edit_field=field)
+    await state.set_state(EditItemFSM.waiting_value)
+
+    prompts = {
+        "title": ("✍️ Введіть нову <b>назву</b> бажанки:", get_step_back_kb()),
+        "price": ("💰 Введіть нову <b>орієнтовну ціну</b> або натисніть «🗑 Очистити поле»:", get_edit_clear_kb()),
+        "photo": ("🖼 Надішліть нове <b>фото товару</b> або натисніть «🗑 Очистити поле»:", get_edit_clear_kb()),
+        "url": ("🔗 Надішліть нове <b>посилання на товар</b> або натисніть «🗑 Очистити поле»:", get_edit_clear_kb()),
+        "comment": ("💬 Введіть новий <b>коментар</b> або натисніть «🗑 Очистити поле»:", get_edit_clear_kb()),
+    }
+    prompt_text, kb = prompts[field]
+    await callback.message.answer(prompt_text, reply_markup=kb)
+    await callback.answer()
+
+
+@router.callback_query(EditItemFSM.choose_category, F.data == "edit_back_menu")
+async def cb_edit_cat_back_to_menu(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(EditItemFSM.choose_field)
+    await callback.message.edit_reply_markup(reply_markup=get_edit_item_fields_kb())
+    await callback.answer()
+
+
+@router.callback_query(EditItemFSM.choose_category, F.data.startswith("edit_pick_cat:"))
+async def cb_edit_pick_category(
+    callback: CallbackQuery, state: FSMContext, db_path: str
+) -> None:
+    token = callback.data.split(":", 1)[1]
+    if token == "CUSTOM":
+        await state.set_state(EditItemFSM.custom_category)
+        await callback.message.answer("✍️ Введіть нову назву категорії:", reply_markup=get_step_back_kb())
+        await callback.answer()
+        return
+
+    data = await state.get_data()
+    wl_id, item_id, old_token = data["wishlist_id"], data["item_id"], data["cat_token"]
+    choices: list[str] = data.get("cat_choices") or []
+
+    new_cat: str | None = None
+    if token != "NONE":
+        try:
+            idx = int(token)
+            if 0 <= idx < len(choices):
+                new_cat = choices[idx]
+        except ValueError:
+            pass
+
+    await update_item_field(db_path, item_id, "category", new_cat)
+    await state.clear()
+
+    new_categories = await get_wishlist_categories(db_path, wl_id)
+    new_token = _resolve_token_after_category_change(new_categories, old_token, new_cat)
+    category, only_uncat, safe_token, _ = _resolve_category_filter(new_categories, new_token)
+    items = await get_wishlist_items(db_path, wl_id, category=category, only_uncategorized=only_uncat)
+    found_idx = next((i for i, it in enumerate(items) if it["id"] == item_id), 0)
+
+    await _render_owner_card(callback, items[found_idx], wl_id, safe_token, found_idx, len(items))
+    await callback.answer("✅ Категорію оновлено!")
+
+
+@router.message(EditItemFSM.custom_category, F.text == "⬅️ Назад")
+async def edit_custom_cat_back(
+    message: Message, state: FSMContext, db_path: str
+) -> None:
+    data = await state.get_data()
+    item = await get_item_by_id(db_path, data["item_id"])
+    existing = await get_wishlist_categories(db_path, data["wishlist_id"])
+    await state.update_data(cat_choices=existing)
+    await state.set_state(EditItemFSM.choose_category)
+
+    await message.answer("Оберіть дію для категорії:", reply_markup=get_main_menu())
+    if item:
+        await _send_edit_menu_message(
+            message, item, "✏️ <b>Оберіть категорію:</b>", get_edit_category_pick_kb(existing)
+        )
+
+
+@router.message(EditItemFSM.custom_category)
+async def process_edit_custom_category(
+    message: Message, state: FSMContext, db_path: str
+) -> None:
+    cat = (message.text or "").strip()
+    if len(cat) < 2 or len(cat) > 40:
+        await message.answer("Назва категорії має містити від 2 до 40 символів. Спробуйте ще раз:")
+        return
+
+    data = await state.get_data()
+    wl_id, item_id, old_token = data["wishlist_id"], data["item_id"], data["cat_token"]
+
+    await update_item_field(db_path, item_id, "category", cat)
+    await state.clear()
+
+    new_categories = await get_wishlist_categories(db_path, wl_id)
+    new_token = _resolve_token_after_category_change(new_categories, old_token, cat)
+    category, only_uncat, safe_token, _ = _resolve_category_filter(new_categories, new_token)
+    items = await get_wishlist_items(db_path, wl_id, category=category, only_uncategorized=only_uncat)
+    found_idx = next((i for i, it in enumerate(items) if it["id"] == item_id), 0)
+
+    await message.answer(f"✅ Категорію змінено на <b>«{escape(cat)}»</b>!", reply_markup=get_main_menu())
+    await _send_owner_card_message(message, items[found_idx], wl_id, safe_token, found_idx, len(items))
+
+
+@router.message(EditItemFSM.waiting_value, F.text == "⬅️ Назад")
+async def edit_value_step_back(
+    message: Message, state: FSMContext, db_path: str
+) -> None:
+    data = await state.get_data()
+    item = await get_item_by_id(db_path, data["item_id"])
+    await state.set_state(EditItemFSM.choose_field)
+
+    await message.answer("Повертаємось до вибору параметра:", reply_markup=get_main_menu())
+    if item:
+        await _send_edit_menu_message(
+            message, item, "✏️ <b>Оберіть, що саме хочете змінити:</b>", get_edit_item_fields_kb()
+        )
+
+
+@router.message(EditItemFSM.waiting_value)
+async def process_edit_field_value(
+    message: Message, state: FSMContext, db_path: str
+) -> None:
+    data = await state.get_data()
+    wl_id, item_id, cat_token, field = data["wishlist_id"], data["item_id"], data["cat_token"], data["edit_field"]
+
+    is_clear = message.text == "🗑 Очистити поле"
+    db_column = "photo_id" if field == "photo" else field
+    new_value: str | None = None
+
+    if is_clear:
+        if field == "title":
+            await message.answer("Назва не може бути порожньою. Введіть нову назву:")
+            return
+        new_value = None
+    elif field == "title":
+        title = (message.text or "").strip()
+        if len(title) < 2:
+            await message.answer("Назва занадто коротка. Введіть нову назву товару:")
+            return
+        new_value = title
+    elif field == "price":
+        price = (message.text or "").strip()
+        if not price:
+            await message.answer("Введіть ціну або натисніть «🗑 Очистити поле»:")
+            return
+        new_value = price
+    elif field == "comment":
+        comment = (message.text or "").strip()
+        if not comment:
+            await message.answer("Введіть коментар або натисніть «🗑 Очистити поле»:")
+            return
+        new_value = comment
+    elif field == "url":
+        extracted = extract_url(message.text or "")
+        if not extracted:
+            await message.answer("Введіть коректне посилання або натисніть «🗑 Очистити поле»:")
+            return
+        new_value = extracted
+    elif field == "photo":
+        if not message.photo:
+            await message.answer("Надішліть зображення або натисніть «🗑 Очистити поле»:")
+            return
+        new_value = message.photo[-1].file_id
+
+    await update_item_field(db_path, item_id, db_column, new_value)
+    await state.clear()
+
+    categories = await get_wishlist_categories(db_path, wl_id)
+    category, only_uncat, safe_token, _ = _resolve_category_filter(categories, cat_token)
+    items = await get_wishlist_items(db_path, wl_id, category=category, only_uncategorized=only_uncat)
+    if not items:
+        items = await get_wishlist_items(db_path, wl_id)
+        safe_token = "ALL"
+
+    found_idx = next((i for i, it in enumerate(items) if it["id"] == item_id), 0)
+
+    await message.answer("✅ Зміни збережено!", reply_markup=get_main_menu())
+    await _send_owner_card_message(message, items[found_idx], wl_id, safe_token, found_idx, len(items))
 
 
 @router.callback_query(F.data == "noop")

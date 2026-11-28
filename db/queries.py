@@ -4,7 +4,7 @@ import aiosqlite
 
 from services.backup import trigger_backup
 
-SUGGESTED_CATEGORIES = ["Косметика", "Дороге", "Для дому"]
+ALLOWED_ITEM_FIELDS = {"title", "category", "price", "url", "photo_id", "comment"}
 
 
 async def get_or_create_main_wishlist(
@@ -17,13 +17,7 @@ async def get_or_create_main_wishlist(
             (owner_id, owner_name),
         )
         cursor = await db.execute(
-            """
-            SELECT id, owner_id, title, share_code
-            FROM wishlists
-            WHERE owner_id = ?
-            ORDER BY id ASC
-            LIMIT 1
-            """,
+            "SELECT id, owner_id, title, share_code FROM wishlists WHERE owner_id = ? ORDER BY id ASC LIMIT 1",
             (owner_id,),
         )
         existing = await cursor.fetchone()
@@ -33,9 +27,7 @@ async def get_or_create_main_wishlist(
 
         while True:
             share_code = secrets.token_urlsafe(6)
-            check = await db.execute(
-                "SELECT id FROM wishlists WHERE share_code = ?", (share_code,)
-            )
+            check = await db.execute("SELECT id FROM wishlists WHERE share_code = ?", (share_code,))
             if await check.fetchone() is None:
                 break
 
@@ -48,12 +40,7 @@ async def get_or_create_main_wishlist(
         wl_id = cursor.lastrowid
 
     trigger_backup()
-    return {
-        "id": wl_id,
-        "owner_id": owner_id,
-        "title": default_title,
-        "share_code": share_code,
-    }
+    return {"id": wl_id, "owner_id": owner_id, "title": default_title, "share_code": share_code}
 
 
 async def create_wishlist(
@@ -102,79 +89,99 @@ async def add_item(
     return item_id
 
 
-async def get_wishlist_categories(db_path: str, wishlist_id: int) -> list[str]:
+async def get_item_by_id(db_path: str, item_id: int) -> dict[str, Any] | None:
+    async with aiosqlite.connect(db_path) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            """
+            SELECT
+                i.id, i.wishlist_id, i.title,
+                NULLIF(TRIM(i.category), '') AS category,
+                i.price, i.url, i.photo_id, i.comment,
+                CASE WHEN b.id IS NOT NULL THEN 1 ELSE 0 END AS is_booked
+            FROM items i
+            LEFT JOIN bookings b ON b.item_id = i.id
+            WHERE i.id = ?
+            """,
+            (item_id,),
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+
+async def update_item_field(
+    db_path: str, item_id: int, field: str, value: str | None
+) -> None:
+    if field not in ALLOWED_ITEM_FIELDS:
+        raise ValueError(f"Unsupported item field: {field}")
+    clean_val = (value or "").strip() or None if field != "photo_id" else value
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(f"UPDATE items SET {field} = ? WHERE id = ?", (clean_val, item_id))
+        await db.commit()
+    trigger_backup()
+
+
+async def get_wishlist_category_counts(
+    db_path: str, wishlist_id: int
+) -> tuple[list[tuple[str, int]], int]:
     async with aiosqlite.connect(db_path) as db:
         cursor = await db.execute(
             """
-            SELECT DISTINCT TRIM(category) AS cat
+            SELECT COALESCE(NULLIF(TRIM(category), ''), '') AS cat, COUNT(*) AS cnt
             FROM items
             WHERE wishlist_id = ?
-              AND category IS NOT NULL
-              AND TRIM(category) != ''
+            GROUP BY cat
             """,
             (wishlist_id,),
         )
         rows = await cursor.fetchall()
 
-    found = [r[0] for r in rows if r[0]]
-    ordered: list[str] = []
-    for cat in SUGGESTED_CATEGORIES:
-        if cat in found and cat not in ordered:
-            ordered.append(cat)
-    for cat in sorted(found, key=str.lower):
-        if cat not in ordered:
-            ordered.append(cat)
-    return ordered
+    categorized: list[tuple[str, int]] = []
+    uncategorized = 0
+    for cat, cnt in rows:
+        if cat:
+            categorized.append((cat, cnt))
+        else:
+            uncategorized += cnt
+
+    categorized.sort(key=lambda pair: pair[0].lower())
+    return categorized, uncategorized
+
+
+async def get_wishlist_categories(db_path: str, wishlist_id: int) -> list[str]:
+    categorized, _ = await get_wishlist_category_counts(db_path, wishlist_id)
+    return [cat for cat, _ in categorized]
 
 
 async def get_wishlist_items(
-    db_path: str, wishlist_id: int, category: str | None = None
+    db_path: str,
+    wishlist_id: int,
+    category: str | None = None,
+    only_uncategorized: bool = False,
 ) -> list[dict[str, Any]]:
+    conditions = ["i.wishlist_id = ?"]
+    params: list[Any] = [wishlist_id]
+    if only_uncategorized:
+        conditions.append("(i.category IS NULL OR TRIM(i.category) = '')")
+    elif category and category != "ALL":
+        conditions.append("TRIM(i.category) = ?")
+        params.append(category)
+
+    query = f"""
+        SELECT
+            i.id, i.wishlist_id, i.title,
+            NULLIF(TRIM(i.category), '') AS category,
+            i.price, i.url, i.photo_id, i.comment,
+            CASE WHEN b.id IS NOT NULL THEN 1 ELSE 0 END AS is_booked
+        FROM items i
+        LEFT JOIN bookings b ON b.item_id = i.id
+        WHERE {' AND '.join(conditions)}
+        ORDER BY i.id ASC
+    """
     async with aiosqlite.connect(db_path) as db:
         db.row_factory = aiosqlite.Row
-        if category and category != "ALL":
-            cursor = await db.execute(
-                """
-                SELECT
-                    i.id,
-                    i.wishlist_id,
-                    i.title,
-                    NULLIF(TRIM(i.category), '') AS category,
-                    i.price,
-                    i.url,
-                    i.photo_id,
-                    i.comment,
-                    CASE WHEN b.id IS NOT NULL THEN 1 ELSE 0 END AS is_booked
-                FROM items i
-                LEFT JOIN bookings b ON b.item_id = i.id
-                WHERE i.wishlist_id = ?
-                  AND TRIM(i.category) = ?
-                ORDER BY i.id ASC
-                """,
-                (wishlist_id, category),
-            )
-        else:
-            cursor = await db.execute(
-                """
-                SELECT
-                    i.id,
-                    i.wishlist_id,
-                    i.title,
-                    NULLIF(TRIM(i.category), '') AS category,
-                    i.price,
-                    i.url,
-                    i.photo_id,
-                    i.comment,
-                    CASE WHEN b.id IS NOT NULL THEN 1 ELSE 0 END AS is_booked
-                FROM items i
-                LEFT JOIN bookings b ON b.item_id = i.id
-                WHERE i.wishlist_id = ?
-                ORDER BY i.id ASC
-                """,
-                (wishlist_id,),
-            )
-        rows = await cursor.fetchall()
-        return [dict(row) for row in rows]
+        cursor = await db.execute(query, params)
+        return [dict(row) for row in await cursor.fetchall()]
 
 
 async def delete_item(db_path: str, item_id: int) -> None:
@@ -191,10 +198,7 @@ async def get_wishlist_by_code(db_path: str, share_code: str) -> dict[str, Any] 
         cursor = await db.execute(
             """
             SELECT
-                w.id,
-                w.owner_id,
-                w.title,
-                w.share_code,
+                w.id, w.owner_id, w.title, w.share_code,
                 COALESCE(u.full_name, 'Власник вішліста') AS owner_name,
                 u.username AS owner_username
             FROM wishlists w
@@ -210,10 +214,7 @@ async def get_wishlist_by_code(db_path: str, share_code: str) -> dict[str, Any] 
 async def save_friend_wishlist(db_path: str, user_id: int, wishlist_id: int) -> None:
     async with aiosqlite.connect(db_path) as db:
         await db.execute(
-            """
-            INSERT OR IGNORE INTO saved_wishlists (user_id, wishlist_id)
-            VALUES (?, ?)
-            """,
+            "INSERT OR IGNORE INTO saved_wishlists (user_id, wishlist_id) VALUES (?, ?)",
             (user_id, wishlist_id),
         )
         await db.commit()
@@ -226,8 +227,7 @@ async def get_saved_wishlists(db_path: str, user_id: int) -> list[dict[str, Any]
         cursor = await db.execute(
             """
             SELECT
-                w.id,
-                w.title,
+                w.id, w.title,
                 COALESCE(u.full_name, 'Друг') AS owner_name,
                 COUNT(i.id) AS items_count
             FROM saved_wishlists sw
@@ -240,8 +240,7 @@ async def get_saved_wishlists(db_path: str, user_id: int) -> list[dict[str, Any]
             """,
             (user_id,),
         )
-        rows = await cursor.fetchall()
-        return [dict(row) for row in rows]
+        return [dict(row) for row in await cursor.fetchall()]
 
 
 async def remove_saved_wishlist(db_path: str, user_id: int, wishlist_id: int) -> None:
@@ -255,53 +254,34 @@ async def remove_saved_wishlist(db_path: str, user_id: int, wishlist_id: int) ->
 
 
 async def get_wishlist_items_for_guest(
-    db_path: str, wishlist_id: int, category: str | None = None
+    db_path: str,
+    wishlist_id: int,
+    category: str | None = None,
+    only_uncategorized: bool = False,
 ) -> list[dict[str, Any]]:
+    conditions = ["i.wishlist_id = ?"]
+    params: list[Any] = [wishlist_id]
+    if only_uncategorized:
+        conditions.append("(i.category IS NULL OR TRIM(i.category) = '')")
+    elif category and category != "ALL":
+        conditions.append("TRIM(i.category) = ?")
+        params.append(category)
+
+    query = f"""
+        SELECT
+            i.id, i.wishlist_id, i.title,
+            NULLIF(TRIM(i.category), '') AS category,
+            i.price, i.url, i.photo_id, i.comment,
+            b.booker_id
+        FROM items i
+        LEFT JOIN bookings b ON b.item_id = i.id
+        WHERE {' AND '.join(conditions)}
+        ORDER BY i.id ASC
+    """
     async with aiosqlite.connect(db_path) as db:
         db.row_factory = aiosqlite.Row
-        if category and category != "ALL":
-            cursor = await db.execute(
-                """
-                SELECT
-                    i.id,
-                    i.wishlist_id,
-                    i.title,
-                    NULLIF(TRIM(i.category), '') AS category,
-                    i.price,
-                    i.url,
-                    i.photo_id,
-                    i.comment,
-                    b.booker_id
-                FROM items i
-                LEFT JOIN bookings b ON b.item_id = i.id
-                WHERE i.wishlist_id = ?
-                  AND TRIM(i.category) = ?
-                ORDER BY i.id ASC
-                """,
-                (wishlist_id, category),
-            )
-        else:
-            cursor = await db.execute(
-                """
-                SELECT
-                    i.id,
-                    i.wishlist_id,
-                    i.title,
-                    NULLIF(TRIM(i.category), '') AS category,
-                    i.price,
-                    i.url,
-                    i.photo_id,
-                    i.comment,
-                    b.booker_id
-                FROM items i
-                LEFT JOIN bookings b ON b.item_id = i.id
-                WHERE i.wishlist_id = ?
-                ORDER BY i.id ASC
-                """,
-                (wishlist_id,),
-            )
-        rows = await cursor.fetchall()
-        return [dict(row) for row in rows]
+        cursor = await db.execute(query, params)
+        return [dict(row) for row in await cursor.fetchall()]
 
 
 async def book_item(db_path: str, item_id: int, booker_id: int) -> bool:
@@ -337,11 +317,8 @@ async def get_item_with_owner(db_path: str, item_id: int) -> dict[str, Any] | No
         cursor = await db.execute(
             """
             SELECT
-                i.id AS item_id,
-                i.title AS item_title,
-                w.id AS wishlist_id,
-                w.title AS wishlist_title,
-                w.owner_id AS owner_id
+                i.id AS item_id, i.title AS item_title,
+                w.id AS wishlist_id, w.title AS wishlist_title, w.owner_id AS owner_id
             FROM items i
             JOIN wishlists w ON w.id = i.wishlist_id
             WHERE i.id = ?
@@ -357,10 +334,7 @@ async def create_anon_question(
 ) -> int:
     async with aiosqlite.connect(db_path) as db:
         cursor = await db.execute(
-            """
-            INSERT INTO anon_questions (item_id, asker_id, question, is_answered)
-            VALUES (?, ?, ?, 0)
-            """,
+            "INSERT INTO anon_questions (item_id, asker_id, question, is_answered) VALUES (?, ?, ?, 0)",
             (item_id, asker_id, question),
         )
         await db.commit()
@@ -377,16 +351,9 @@ async def get_anon_question_by_id(
         cursor = await db.execute(
             """
             SELECT
-                q.id,
-                q.item_id,
-                q.asker_id,
-                q.question,
-                q.answer,
-                q.is_answered,
+                q.id, q.item_id, q.asker_id, q.question, q.answer, q.is_answered,
                 i.title AS item_title,
-                w.id AS wishlist_id,
-                w.title AS wishlist_title,
-                w.owner_id AS owner_id
+                w.id AS wishlist_id, w.title AS wishlist_title, w.owner_id AS owner_id
             FROM anon_questions q
             JOIN items i ON i.id = q.item_id
             JOIN wishlists w ON w.id = i.wishlist_id
@@ -401,11 +368,7 @@ async def get_anon_question_by_id(
 async def save_anon_answer(db_path: str, question_id: int, answer: str) -> None:
     async with aiosqlite.connect(db_path) as db:
         await db.execute(
-            """
-            UPDATE anon_questions
-            SET answer = ?, is_answered = 1
-            WHERE id = ?
-            """,
+            "UPDATE anon_questions SET answer = ?, is_answered = 1 WHERE id = ?",
             (answer, question_id),
         )
         await db.commit()
@@ -422,10 +385,7 @@ async def create_event(
 ) -> int:
     async with aiosqlite.connect(db_path) as db:
         cursor = await db.execute(
-            """
-            INSERT INTO events (user_id, title, event_day, event_month, wishlist_id)
-            VALUES (?, ?, ?, ?, ?)
-            """,
+            "INSERT INTO events (user_id, title, event_day, event_month, wishlist_id) VALUES (?, ?, ?, ?, ?)",
             (user_id, title, event_day, event_month, wishlist_id),
         )
         await db.commit()
@@ -440,13 +400,8 @@ async def get_user_events(db_path: str, user_id: int) -> list[dict[str, Any]]:
         cursor = await db.execute(
             """
             SELECT
-                e.id,
-                e.title,
-                e.event_day,
-                e.event_month,
-                e.wishlist_id,
-                w.title AS wishlist_title,
-                u.full_name AS wishlist_owner
+                e.id, e.title, e.event_day, e.event_month, e.wishlist_id,
+                w.title AS wishlist_title, u.full_name AS wishlist_owner
             FROM events e
             LEFT JOIN wishlists w ON w.id = e.wishlist_id
             LEFT JOIN users u ON u.user_id = w.owner_id
@@ -455,16 +410,12 @@ async def get_user_events(db_path: str, user_id: int) -> list[dict[str, Any]]:
             """,
             (user_id,),
         )
-        rows = await cursor.fetchall()
-        return [dict(row) for row in rows]
+        return [dict(row) for row in await cursor.fetchall()]
 
 
 async def delete_event(db_path: str, event_id: int, user_id: int) -> None:
     async with aiosqlite.connect(db_path) as db:
-        await db.execute(
-            "DELETE FROM events WHERE id = ? AND user_id = ?",
-            (event_id, user_id),
-        )
+        await db.execute("DELETE FROM events WHERE id = ? AND user_id = ?", (event_id, user_id))
         await db.commit()
     trigger_backup()
 
@@ -474,17 +425,9 @@ async def get_all_events_for_reminders(db_path: str) -> list[dict[str, Any]]:
         db.row_factory = aiosqlite.Row
         cursor = await db.execute(
             """
-            SELECT
-                e.id,
-                e.user_id,
-                e.title,
-                e.event_day,
-                e.event_month,
-                e.wishlist_id,
-                w.title AS wishlist_title
+            SELECT e.id, e.user_id, e.title, e.event_day, e.event_month, e.wishlist_id, w.title AS wishlist_title
             FROM events e
             LEFT JOIN wishlists w ON w.id = e.wishlist_id
             """
         )
-        rows = await cursor.fetchall()
-        return [dict(row) for row in rows]
+        return [dict(row) for row in await cursor.fetchall()]

@@ -36,3 +36,13 @@ def get_skip_kb() -> ReplyKeyboardMarkup:
         ],
         resize_keyboard=True,
     )
+
+
+def get_edit_clear_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="🗑 Очистити поле")],
+            [KeyboardButton(text="⬅️ Назад"), KeyboardButton(text="❌ Скасувати")],
+        ],
+        resize_keyboard=True,
+    )
