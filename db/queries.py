@@ -30,6 +30,36 @@ async def create_wishlist(
     trigger_backup()
     return wl_id, share_code
 
+
+async def get_user_wishlists(db_path: str, owner_id: int) -> list[dict[str, Any]]:
+    async with aiosqlite.connect(db_path) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            """
+            SELECT w.id, w.title, w.share_code, COUNT(i.id) AS items_count
+            FROM wishlists w
+            LEFT JOIN items i ON i.wishlist_id = w.id
+            WHERE w.owner_id = ?
+            GROUP BY w.id
+            ORDER BY w.id DESC
+            """,
+            (owner_id,),
+        )
+        rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
+
+
+async def get_wishlist_by_id(db_path: str, wishlist_id: int) -> dict[str, Any] | None:
+    async with aiosqlite.connect(db_path) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(
+            "SELECT id, owner_id, title, share_code FROM wishlists WHERE id = ?",
+            (wishlist_id,),
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+
 async def delete_wishlist(db_path: str, wishlist_id: int, owner_id: int) -> None:
     async with aiosqlite.connect(db_path) as db:
         await db.execute("PRAGMA foreign_keys = ON;")
