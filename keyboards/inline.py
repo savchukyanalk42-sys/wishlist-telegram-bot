@@ -44,6 +44,12 @@ def get_single_wishlist_kb(
     return builder.as_markup()
 
 
+def get_share_back_kb(wishlist_id: int) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🔙 Назад до вішліста", callback_data=f"wl_open:{wishlist_id}")
+    return builder.as_markup()
+
+
 def get_owner_items_list_kb(
     wishlist_id: int,
     cat_token: str,

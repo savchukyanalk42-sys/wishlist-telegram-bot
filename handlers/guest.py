@@ -20,6 +20,12 @@ from keyboards.inline import (
     get_guest_items_list_kb,
     get_guest_card_kb,
 )
+from services.ui_cleaner import (
+    delete_user_message,
+    clear_bot_ui,
+    track_bot_message,
+    replace_bot_screen,
+)
 
 router = Router(name="guest")
 
@@ -76,27 +82,37 @@ async def _resolve_owner_name(db_path: str, wishlist: dict, user_id: int) -> str
 
 
 async def send_guest_wishlist_entry(
-    message: Message, db_path: str, wishlist: dict, current_user_id: int
+    message: Message,
+    db_path: str,
+    wishlist: dict,
+    current_user_id: int,
+    clear_before: bool = True,
 ) -> None:
+    chat_id = message.chat.id
     all_items = await get_wishlist_items_for_guest(db_path, wishlist["id"])
     cat_counts, uncat_cnt = await get_wishlist_category_counts(db_path, wishlist["id"])
     owner_name = await _resolve_owner_name(db_path, wishlist, current_user_id)
     is_owner = wishlist["owner_id"] == current_user_id
 
+    if clear_before:
+        await clear_bot_ui(message.bot, chat_id)
+
     if not all_items:
-        await message.answer(
+        sent = await message.answer(
             f"👤 <b>Вішліст: {escape(owner_name)}</b>\n\nУ цьому списку поки немає жодної бажанки.",
         )
+        track_bot_message(chat_id, sent.message_id)
         return
 
     hint = "Оберіть категорію або відкрийте список бажанок:" if cat_counts else "Оберіть дію нижче:"
     text = f"👤 <b>Вішліст: {escape(owner_name)}</b>\n📦 Усього бажанок: <b>{len(all_items)}</b>\n{hint}"
-    await message.answer(
+    sent = await message.answer(
         text,
         reply_markup=get_guest_categories_kb(
             wishlist["id"], len(all_items), cat_counts, uncat_cnt, is_owner=is_owner
         ),
     )
+    track_bot_message(chat_id, sent.message_id)
 
 
 async def _render_guest_card(
@@ -110,6 +126,8 @@ async def _render_guest_card(
 ) -> None:
     current_user_id = callback.from_user.id
     is_owner = wishlist["owner_id"] == current_user_id
+    chat_id = callback.message.chat.id
+    msg_id = callback.message.message_id
 
     caption = format_guest_item_caption(item, owner_name, current_user_id)
     kb = get_guest_card_kb(
@@ -131,44 +149,56 @@ async def _render_guest_card(
                     media=InputMediaPhoto(media=photo_id, caption=caption),
                     reply_markup=kb,
                 )
+                await clear_bot_ui(callback.bot, chat_id, keep_message_id=msg_id)
                 return
             except TelegramBadRequest:
                 pass
         else:
-            try:
-                await callback.message.answer_photo(photo=photo_id, caption=caption, reply_markup=kb)
-                await callback.message.delete()
-                return
-            except TelegramBadRequest:
-                pass
+            await replace_bot_screen(
+                callback.bot,
+                chat_id,
+                caption,
+                reply_markup=kb,
+                photo=photo_id,
+                extra_delete_id=msg_id,
+            )
+            return
 
     if not callback.message.photo:
         try:
             await callback.message.edit_text(text=caption, reply_markup=kb)
+            await clear_bot_ui(callback.bot, chat_id, keep_message_id=msg_id)
             return
         except TelegramBadRequest:
             pass
 
-    await callback.message.answer(text=caption, reply_markup=kb)
-    try:
-        await callback.message.delete()
-    except TelegramBadRequest:
-        pass
+    await replace_bot_screen(
+        callback.bot,
+        chat_id,
+        caption,
+        reply_markup=kb,
+        extra_delete_id=msg_id,
+    )
 
 
 @router.message(F.text == "👀 Списки друзів")
 async def show_friends_wishlists(message: Message, state: FSMContext, db_path: str) -> None:
+    await delete_user_message(message)
     await state.clear()
     saved = await get_saved_wishlists(db_path, message.from_user.id)
     if not saved:
-        await message.answer(
+        await replace_bot_screen(
+            message.bot,
+            message.chat.id,
             "👀 <b>Списки друзів порожні.</b>\n\n"
             "Коли друг надішле вам своє посилання на вішліст, перейдіть за ним — "
-            "він автоматично збережеться в цьому розділі."
+            "він автоматично збережеться в цьому розділі.",
         )
         return
 
-    await message.answer(
+    await replace_bot_screen(
+        message.bot,
+        message.chat.id,
         "👀 <b>Збережені вішлісти друзів:</b>\nОберіть людину для перегляду бажанок:",
         reply_markup=get_saved_wishlists_kb(saved),
     )
@@ -182,11 +212,15 @@ async def cb_back_to_friends_lists(callback: CallbackQuery, db_path: str) -> Non
         if saved
         else "👀 У вас поки немає збережених списків друзів."
     )
+    chat_id = callback.message.chat.id
+    msg_id = callback.message.message_id
     if callback.message.photo:
-        await callback.message.answer(text, reply_markup=get_saved_wishlists_kb(saved))
-        await callback.message.delete()
+        await replace_bot_screen(
+            callback.bot, chat_id, text, reply_markup=get_saved_wishlists_kb(saved), extra_delete_id=msg_id
+        )
     else:
         await callback.message.edit_text(text, reply_markup=get_saved_wishlists_kb(saved))
+        await clear_bot_ui(callback.bot, chat_id, keep_message_id=msg_id)
     await callback.answer()
 
 
@@ -210,12 +244,14 @@ async def cb_guest_categories(callback: CallbackQuery, db_path: str) -> None:
     hint = "Оберіть категорію або відкрийте список бажанок:" if cat_counts else "Оберіть дію нижче:"
     text = f"👤 <b>Вішліст: {escape(owner_name)}</b>\n📦 Усього бажанок: <b>{len(all_items)}</b>\n{hint}"
     kb = get_guest_categories_kb(wl_id, len(all_items), cat_counts, uncat_cnt, is_owner=is_owner)
+    chat_id = callback.message.chat.id
+    msg_id = callback.message.message_id
 
     if callback.message.photo:
-        await callback.message.answer(text, reply_markup=kb)
-        await callback.message.delete()
+        await replace_bot_screen(callback.bot, chat_id, text, reply_markup=kb, extra_delete_id=msg_id)
     else:
         await callback.message.edit_text(text, reply_markup=kb)
+        await clear_bot_ui(callback.bot, chat_id, keep_message_id=msg_id)
     await callback.answer()
 
 
@@ -245,12 +281,14 @@ async def cb_guest_items_list(callback: CallbackQuery, db_path: str) -> None:
         "Оберіть бажанку зі списку:"
     )
     kb = get_guest_items_list_kb(wl_id, safe_token, items, callback.from_user.id)
+    chat_id = callback.message.chat.id
+    msg_id = callback.message.message_id
 
     if callback.message.photo:
-        await callback.message.answer(text, reply_markup=kb)
-        await callback.message.delete()
+        await replace_bot_screen(callback.bot, chat_id, text, reply_markup=kb, extra_delete_id=msg_id)
     else:
         await callback.message.edit_text(text, reply_markup=kb)
+        await clear_bot_ui(callback.bot, chat_id, keep_message_id=msg_id)
     await callback.answer()
 
 
@@ -341,9 +379,13 @@ async def cb_unsave_friend_wishlist(callback: CallbackQuery, db_path: str) -> No
         if saved
         else "🗑 Список прибрано зі збережених."
     )
+    chat_id = callback.message.chat.id
+    msg_id = callback.message.message_id
     await callback.answer("Видалено зі списків друзів")
     if callback.message.photo:
-        await callback.message.answer(text, reply_markup=get_saved_wishlists_kb(saved))
-        await callback.message.delete()
+        await replace_bot_screen(
+            callback.bot, chat_id, text, reply_markup=get_saved_wishlists_kb(saved), extra_delete_id=msg_id
+        )
     else:
         await callback.message.edit_text(text, reply_markup=get_saved_wishlists_kb(saved))
+        await clear_bot_ui(callback.bot, chat_id, keep_message_id=msg_id)

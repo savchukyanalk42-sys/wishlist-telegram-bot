@@ -19,12 +19,19 @@ from db.queries import (
 from keyboards.reply import get_main_menu, get_step_back_kb, get_edit_clear_kb
 from keyboards.inline import (
     get_single_wishlist_kb,
+    get_share_back_kb,
     get_owner_items_list_kb,
     get_owner_card_kb,
     get_edit_item_fields_kb,
     get_edit_category_pick_kb,
 )
 from services.parser import extract_url
+from services.ui_cleaner import (
+    delete_user_message,
+    clear_bot_ui,
+    track_bot_message,
+    replace_bot_screen,
+)
 
 router = Router(name="wishlists")
 
@@ -77,34 +84,64 @@ def format_owner_item_caption(item: dict) -> str:
     return "\n".join(lines)
 
 
-async def _send_owner_card_message(
-    message: Message, item: dict, wl_id: int, cat_token: str, index: int, total: int
+async def _send_owner_card_with_status(
+    message: Message,
+    status_text: str,
+    item: dict,
+    wl_id: int,
+    cat_token: str,
+    index: int,
+    total: int,
 ) -> None:
+    chat_id = message.chat.id
+    await clear_bot_ui(message.bot, chat_id)
+
+    m_status = await message.answer(status_text, reply_markup=get_main_menu())
+    track_bot_message(chat_id, m_status.message_id)
+
     caption = format_owner_item_caption(item)
     kb = get_owner_card_kb(wl_id, item["id"], cat_token, index, total)
     if item.get("photo_id"):
         try:
-            await message.answer_photo(photo=item["photo_id"], caption=caption, reply_markup=kb)
+            m_card = await message.answer_photo(
+                photo=item["photo_id"], caption=caption, reply_markup=kb
+            )
+            track_bot_message(chat_id, m_card.message_id)
             return
         except TelegramBadRequest:
             pass
-    await message.answer(text=caption, reply_markup=kb)
+
+    m_card = await message.answer(text=caption, reply_markup=kb)
+    track_bot_message(chat_id, m_card.message_id)
 
 
 async def _send_edit_menu_message(message: Message, item: dict, prompt: str, kb) -> None:
+    chat_id = message.chat.id
+    await clear_bot_ui(message.bot, chat_id)
+
+    m_info = await message.answer("Повертаємось до редагування:", reply_markup=get_main_menu())
+    track_bot_message(chat_id, m_info.message_id)
+
     caption = f"{format_owner_item_caption(item)}\n\n{prompt}"
     if item.get("photo_id"):
         try:
-            await message.answer_photo(photo=item["photo_id"], caption=caption, reply_markup=kb)
+            m_card = await message.answer_photo(
+                photo=item["photo_id"], caption=caption, reply_markup=kb
+            )
+            track_bot_message(chat_id, m_card.message_id)
             return
         except TelegramBadRequest:
             pass
-    await message.answer(text=caption, reply_markup=kb)
+
+    m_card = await message.answer(text=caption, reply_markup=kb)
+    track_bot_message(chat_id, m_card.message_id)
 
 
 async def _render_owner_card(
     callback: CallbackQuery, item: dict, wl_id: int, cat_token: str, index: int, total: int
 ) -> None:
+    chat_id = callback.message.chat.id
+    msg_id = callback.message.message_id
     caption = format_owner_item_caption(item)
     kb = get_owner_card_kb(wl_id, item["id"], cat_token, index, total)
     photo_id = item.get("photo_id")
@@ -116,29 +153,36 @@ async def _render_owner_card(
                     media=InputMediaPhoto(media=photo_id, caption=caption),
                     reply_markup=kb,
                 )
+                await clear_bot_ui(callback.bot, chat_id, keep_message_id=msg_id)
                 return
             except TelegramBadRequest:
                 pass
         else:
-            try:
-                await callback.message.answer_photo(photo=photo_id, caption=caption, reply_markup=kb)
-                await callback.message.delete()
-                return
-            except TelegramBadRequest:
-                pass
+            await replace_bot_screen(
+                callback.bot,
+                chat_id,
+                caption,
+                reply_markup=kb,
+                photo=photo_id,
+                extra_delete_id=msg_id,
+            )
+            return
 
     if not callback.message.photo:
         try:
             await callback.message.edit_text(text=caption, reply_markup=kb)
+            await clear_bot_ui(callback.bot, chat_id, keep_message_id=msg_id)
             return
         except TelegramBadRequest:
             pass
 
-    await callback.message.answer(text=caption, reply_markup=kb)
-    try:
-        await callback.message.delete()
-    except TelegramBadRequest:
-        pass
+    await replace_bot_screen(
+        callback.bot,
+        chat_id,
+        caption,
+        reply_markup=kb,
+        extra_delete_id=msg_id,
+    )
 
 
 def _build_wishlist_overview_text(items_count: int, has_categories: bool) -> str:
@@ -152,12 +196,15 @@ def _build_wishlist_overview_text(items_count: int, has_categories: bool) -> str
 
 @router.message(F.text.in_({"🎁 Мій вішліст", "🎁 Мої вішлісти"}))
 async def show_my_wishlist(message: Message, state: FSMContext, db_path: str) -> None:
+    await delete_user_message(message)
     await state.clear()
     wl = await get_or_create_main_wishlist(db_path, message.from_user.id, message.from_user.full_name)
     items = await get_wishlist_items(db_path, wl["id"])
     cat_counts, uncategorized_count = await get_wishlist_category_counts(db_path, wl["id"])
 
-    await message.answer(
+    await replace_bot_screen(
+        message.bot,
+        message.chat.id,
         _build_wishlist_overview_text(len(items), bool(cat_counts)),
         reply_markup=get_single_wishlist_kb(wl["id"], len(items), cat_counts, uncategorized_count),
     )
@@ -176,12 +223,14 @@ async def cb_open_wishlist(callback: CallbackQuery, state: FSMContext, db_path: 
     cat_counts, uncategorized_count = await get_wishlist_category_counts(db_path, wl_id)
     text = _build_wishlist_overview_text(len(items), bool(cat_counts))
     kb = get_single_wishlist_kb(wl_id, len(items), cat_counts, uncategorized_count)
+    chat_id = callback.message.chat.id
+    msg_id = callback.message.message_id
 
     if callback.message.photo:
-        await callback.message.answer(text, reply_markup=kb)
-        await callback.message.delete()
+        await replace_bot_screen(callback.bot, chat_id, text, reply_markup=kb, extra_delete_id=msg_id)
     else:
         await callback.message.edit_text(text, reply_markup=kb)
+        await clear_bot_ui(callback.bot, chat_id, keep_message_id=msg_id)
     await callback.answer()
 
 
@@ -194,11 +243,21 @@ async def cb_share_wishlist(callback: CallbackQuery, bot: Bot, db_path: str) -> 
         return
 
     link = await create_start_link(bot, f"wl_{wl['share_code']}")
-    await callback.message.answer(
+    text = (
         f"🔗 <b>Ваше постійне посилання на вішліст:</b>\n\n"
         f"<code>{link}</code>\n\n"
-        "Поділіться ним із друзями — усі додані подарунки з'являтимуться за цим одним посиланням.",
+        "Поділіться ним із друзями — усі додані подарунки з'являтимуться за цим одним посиланням."
     )
+    chat_id = callback.message.chat.id
+    msg_id = callback.message.message_id
+
+    if callback.message.photo:
+        await replace_bot_screen(
+            bot, chat_id, text, reply_markup=get_share_back_kb(wl_id), extra_delete_id=msg_id
+        )
+    else:
+        await callback.message.edit_text(text, reply_markup=get_share_back_kb(wl_id))
+        await clear_bot_ui(bot, chat_id, keep_message_id=msg_id)
     await callback.answer()
 
 
@@ -224,12 +283,14 @@ async def cb_show_owner_items_list(
 
     text = f"{header} ({len(items)})\nОберіть бажанку зі списку:"
     kb = get_owner_items_list_kb(wl_id, safe_token, items)
+    chat_id = callback.message.chat.id
+    msg_id = callback.message.message_id
 
     if callback.message.photo:
-        await callback.message.answer(text, reply_markup=kb)
-        await callback.message.delete()
+        await replace_bot_screen(callback.bot, chat_id, text, reply_markup=kb, extra_delete_id=msg_id)
     else:
         await callback.message.edit_text(text, reply_markup=kb)
+        await clear_bot_ui(callback.bot, chat_id, keep_message_id=msg_id)
     await callback.answer()
 
 
@@ -293,11 +354,13 @@ async def cb_delete_item(
         cat_counts, uncat_cnt = await get_wishlist_category_counts(db_path, wl_id)
         text = _build_wishlist_overview_text(len(all_items), bool(cat_counts))
         kb = get_single_wishlist_kb(wl_id, len(all_items), cat_counts, uncat_cnt)
+        chat_id = callback.message.chat.id
+        msg_id = callback.message.message_id
         if callback.message.photo:
-            await callback.message.answer(text, reply_markup=kb)
-            await callback.message.delete()
+            await replace_bot_screen(callback.bot, chat_id, text, reply_markup=kb, extra_delete_id=msg_id)
         else:
             await callback.message.edit_text(text, reply_markup=kb)
+            await clear_bot_ui(callback.bot, chat_id, keep_message_id=msg_id)
         return
 
     new_index = index % len(items)
@@ -329,10 +392,14 @@ async def cb_start_edit_item(
     await state.set_state(EditItemFSM.choose_field)
 
     edit_caption = f"{format_owner_item_caption(item)}\n\n✏️ <b>Оберіть, що саме хочете змінити:</b>"
+    chat_id = callback.message.chat.id
+    msg_id = callback.message.message_id
+
     if callback.message.photo:
         await callback.message.edit_caption(caption=edit_caption, reply_markup=get_edit_item_fields_kb())
     else:
         await callback.message.edit_text(text=edit_caption, reply_markup=get_edit_item_fields_kb())
+    await clear_bot_ui(callback.bot, chat_id, keep_message_id=msg_id)
     await callback.answer()
 
 
@@ -387,7 +454,13 @@ async def cb_edit_choose_field(
         "comment": ("💬 Введіть новий <b>коментар</b> або натисніть «🗑 Очистити поле»:", get_edit_clear_kb()),
     }
     prompt_text, kb = prompts[field]
-    await callback.message.answer(prompt_text, reply_markup=kb)
+    await replace_bot_screen(
+        callback.bot,
+        callback.message.chat.id,
+        prompt_text,
+        reply_markup=kb,
+        extra_delete_id=callback.message.message_id,
+    )
     await callback.answer()
 
 
@@ -405,7 +478,13 @@ async def cb_edit_pick_category(
     token = callback.data.split(":", 1)[1]
     if token == "CUSTOM":
         await state.set_state(EditItemFSM.custom_category)
-        await callback.message.answer("✍️ Введіть нову назву категорії:", reply_markup=get_step_back_kb())
+        await replace_bot_screen(
+            callback.bot,
+            callback.message.chat.id,
+            "✍️ Введіть нову назву категорії:",
+            reply_markup=get_step_back_kb(),
+            extra_delete_id=callback.message.message_id,
+        )
         await callback.answer()
         return
 
@@ -439,13 +518,13 @@ async def cb_edit_pick_category(
 async def edit_custom_cat_back(
     message: Message, state: FSMContext, db_path: str
 ) -> None:
+    await delete_user_message(message)
     data = await state.get_data()
     item = await get_item_by_id(db_path, data["item_id"])
     existing = await get_wishlist_categories(db_path, data["wishlist_id"])
     await state.update_data(cat_choices=existing)
     await state.set_state(EditItemFSM.choose_category)
 
-    await message.answer("Оберіть дію для категорії:", reply_markup=get_main_menu())
     if item:
         await _send_edit_menu_message(
             message, item, "✏️ <b>Оберіть категорію:</b>", get_edit_category_pick_kb(existing)
@@ -456,9 +535,15 @@ async def edit_custom_cat_back(
 async def process_edit_custom_category(
     message: Message, state: FSMContext, db_path: str
 ) -> None:
+    await delete_user_message(message)
     cat = (message.text or "").strip()
     if len(cat) < 2 or len(cat) > 40:
-        await message.answer("Назва категорії має містити від 2 до 40 символів. Спробуйте ще раз:")
+        await replace_bot_screen(
+            message.bot,
+            message.chat.id,
+            "Назва категорії має містити від 2 до 40 символів. Спробуйте ще раз:",
+            reply_markup=get_step_back_kb(),
+        )
         return
 
     data = await state.get_data()
@@ -473,19 +558,26 @@ async def process_edit_custom_category(
     items = await get_wishlist_items(db_path, wl_id, category=category, only_uncategorized=only_uncat)
     found_idx = next((i for i, it in enumerate(items) if it["id"] == item_id), 0)
 
-    await message.answer(f"✅ Категорію змінено на <b>«{escape(cat)}»</b>!", reply_markup=get_main_menu())
-    await _send_owner_card_message(message, items[found_idx], wl_id, safe_token, found_idx, len(items))
+    await _send_owner_card_with_status(
+        message,
+        f"✅ Категорію змінено на <b>«{escape(cat)}»</b>!",
+        items[found_idx],
+        wl_id,
+        safe_token,
+        found_idx,
+        len(items),
+    )
 
 
 @router.message(EditItemFSM.waiting_value, F.text == "⬅️ Назад")
 async def edit_value_step_back(
     message: Message, state: FSMContext, db_path: str
 ) -> None:
+    await delete_user_message(message)
     data = await state.get_data()
     item = await get_item_by_id(db_path, data["item_id"])
     await state.set_state(EditItemFSM.choose_field)
 
-    await message.answer("Повертаємось до вибору параметра:", reply_markup=get_main_menu())
     if item:
         await _send_edit_menu_message(
             message, item, "✏️ <b>Оберіть, що саме хочете змінити:</b>", get_edit_item_fields_kb()
@@ -496,47 +588,79 @@ async def edit_value_step_back(
 async def process_edit_field_value(
     message: Message, state: FSMContext, db_path: str
 ) -> None:
+    is_clear = message.text == "🗑 Очистити поле"
+    raw_text = (message.text or "").strip()
+    photo_file_id = message.photo[-1].file_id if message.photo else None
+    await delete_user_message(message)
+
     data = await state.get_data()
     wl_id, item_id, cat_token, field = data["wishlist_id"], data["item_id"], data["cat_token"], data["edit_field"]
+    chat_id = message.chat.id
 
-    is_clear = message.text == "🗑 Очистити поле"
     db_column = "photo_id" if field == "photo" else field
     new_value: str | None = None
 
     if is_clear:
         if field == "title":
-            await message.answer("Назва не може бути порожньою. Введіть нову назву:")
+            await replace_bot_screen(
+                message.bot,
+                chat_id,
+                "Назва не може бути порожньою. Введіть нову назву:",
+                reply_markup=get_step_back_kb(),
+            )
             return
         new_value = None
     elif field == "title":
-        title = (message.text or "").strip()
-        if len(title) < 2:
-            await message.answer("Назва занадто коротка. Введіть нову назву товару:")
+        if len(raw_text) < 2:
+            await replace_bot_screen(
+                message.bot,
+                chat_id,
+                "Назва занадто коротка. Введіть нову назву товару:",
+                reply_markup=get_step_back_kb(),
+            )
             return
-        new_value = title
+        new_value = raw_text
     elif field == "price":
-        price = (message.text or "").strip()
-        if not price:
-            await message.answer("Введіть ціну або натисніть «🗑 Очистити поле»:")
+        if not raw_text:
+            await replace_bot_screen(
+                message.bot,
+                chat_id,
+                "Введіть ціну або натисніть «🗑 Очистити поле»:",
+                reply_markup=get_edit_clear_kb(),
+            )
             return
-        new_value = price
+        new_value = raw_text
     elif field == "comment":
-        comment = (message.text or "").strip()
-        if not comment:
-            await message.answer("Введіть коментар або натисніть «🗑 Очистити поле»:")
+        if not raw_text:
+            await replace_bot_screen(
+                message.bot,
+                chat_id,
+                "Введіть коментар або натисніть «🗑 Очистити поле»:",
+                reply_markup=get_edit_clear_kb(),
+            )
             return
-        new_value = comment
+        new_value = raw_text
     elif field == "url":
-        extracted = extract_url(message.text or "")
+        extracted = extract_url(raw_text)
         if not extracted:
-            await message.answer("Введіть коректне посилання або натисніть «🗑 Очистити поле»:")
+            await replace_bot_screen(
+                message.bot,
+                chat_id,
+                "Введіть коректне посилання або натисніть «🗑 Очистити поле»:",
+                reply_markup=get_edit_clear_kb(),
+            )
             return
         new_value = extracted
     elif field == "photo":
-        if not message.photo:
-            await message.answer("Надішліть зображення або натисніть «🗑 Очистити поле»:")
+        if not photo_file_id:
+            await replace_bot_screen(
+                message.bot,
+                chat_id,
+                "Надішліть зображення або натисніть «🗑 Очистити поле»:",
+                reply_markup=get_edit_clear_kb(),
+            )
             return
-        new_value = message.photo[-1].file_id
+        new_value = photo_file_id
 
     await update_item_field(db_path, item_id, db_column, new_value)
     await state.clear()
@@ -550,8 +674,15 @@ async def process_edit_field_value(
 
     found_idx = next((i for i, it in enumerate(items) if it["id"] == item_id), 0)
 
-    await message.answer("✅ Зміни збережено!", reply_markup=get_main_menu())
-    await _send_owner_card_message(message, items[found_idx], wl_id, safe_token, found_idx, len(items))
+    await _send_owner_card_with_status(
+        message,
+        "✅ Зміни збережено!",
+        items[found_idx],
+        wl_id,
+        safe_token,
+        found_idx,
+        len(items),
+    )
 
 
 @router.callback_query(F.data == "noop")

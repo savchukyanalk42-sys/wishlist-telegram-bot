@@ -21,6 +21,12 @@ from keyboards.inline import (
     get_single_wishlist_kb,
 )
 from services.parser import fetch_product_info, extract_url
+from services.ui_cleaner import (
+    delete_user_message,
+    clear_bot_ui,
+    track_bot_message,
+    replace_bot_screen,
+)
 
 router = Router(name="add_item")
 
@@ -39,22 +45,24 @@ class AddItemFSM(StatesGroup):
 
 @router.message(StateFilter("*"), F.text == "❌ Скасувати")
 async def cancel_any_fsm(message: Message, state: FSMContext) -> None:
+    await delete_user_message(message)
     current_state = await state.get_state()
     await state.clear()
-    if current_state is None:
-        await message.answer("Головне меню:", reply_markup=get_main_menu())
-        return
-    await message.answer("❌ Дію скасовано. Повертаємось у головне меню.", reply_markup=get_main_menu())
+    text = "Головне меню:" if current_state is None else "❌ Дію скасовано. Повертаємось у головне меню."
+    await replace_bot_screen(message.bot, message.chat.id, text, reply_markup=get_main_menu())
 
 
 @router.message(F.text == "➕ Додати бажанку")
 async def start_add_item_menu(message: Message, state: FSMContext, db_path: str) -> None:
+    await delete_user_message(message)
     await state.clear()
     wl = await get_or_create_main_wishlist(db_path, message.from_user.id, message.from_user.full_name)
     await state.update_data(wishlist_id=wl["id"])
     await state.set_state(AddItemFSM.choose_mode)
 
-    await message.answer(
+    await replace_bot_screen(
+        message.bot,
+        message.chat.id,
         "➕ <b>Додавання бажанки у ваш вішліст</b>\n\nОберіть спосіб заповнення картки:",
         reply_markup=get_add_mode_kb(wl["id"]),
     )
@@ -75,18 +83,28 @@ async def cb_select_wishlist_for_item(
     await state.set_state(AddItemFSM.choose_mode)
 
     text = "➕ <b>Додавання бажанки у ваш вішліст</b>\n\nОберіть спосіб заповнення картки:"
+    chat_id = callback.message.chat.id
+    msg_id = callback.message.message_id
     if callback.message.photo:
-        await callback.message.answer(text, reply_markup=get_add_mode_kb(wl_id))
-        await callback.message.delete()
+        await replace_bot_screen(
+            callback.bot, chat_id, text, reply_markup=get_add_mode_kb(wl_id), extra_delete_id=msg_id
+        )
     else:
         await callback.message.edit_text(text, reply_markup=get_add_mode_kb(wl_id))
+        await clear_bot_ui(callback.bot, chat_id, keep_message_id=msg_id)
     await callback.answer()
 
 
 @router.callback_query(AddItemFSM.choose_mode, F.data == "add_mode:url")
 async def cb_mode_url(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(AddItemFSM.url_input)
-    await callback.message.answer("🔗 Надішліть посилання на товар:", reply_markup=get_step_back_kb())
+    await replace_bot_screen(
+        callback.bot,
+        callback.message.chat.id,
+        "🔗 Надішліть посилання на товар:",
+        reply_markup=get_step_back_kb(),
+        extra_delete_id=callback.message.message_id,
+    )
     await callback.answer()
 
 
@@ -94,71 +112,127 @@ async def cb_mode_url(callback: CallbackQuery, state: FSMContext) -> None:
 async def cb_mode_manual(callback: CallbackQuery, state: FSMContext) -> None:
     await state.update_data(flow="manual")
     await state.set_state(AddItemFSM.title)
-    await callback.message.answer("✍️ Введіть назву бажаного подарунка:", reply_markup=get_step_back_kb())
+    await replace_bot_screen(
+        callback.bot,
+        callback.message.chat.id,
+        "✍️ Введіть назву бажаного подарунка:",
+        reply_markup=get_step_back_kb(),
+        extra_delete_id=callback.message.message_id,
+    )
     await callback.answer()
 
 
 @router.message(AddItemFSM.url_input, F.text == "⬅️ Назад")
 @router.message(AddItemFSM.title, F.text == "⬅️ Назад")
 async def back_to_choose_mode(message: Message, state: FSMContext) -> None:
+    await delete_user_message(message)
     data = await state.get_data()
     wl_id = data["wishlist_id"]
+    chat_id = message.chat.id
     await state.set_state(AddItemFSM.choose_mode)
-    await message.answer("Повертаємось до вибору способу:", reply_markup=get_main_menu())
-    await message.answer(
+
+    await clear_bot_ui(message.bot, chat_id)
+    m1 = await message.answer("Повертаємось до вибору способу:", reply_markup=get_main_menu())
+    track_bot_message(chat_id, m1.message_id)
+
+    m2 = await message.answer(
         "➕ <b>Додавання бажанки у ваш вішліст</b>\n\nОберіть спосіб заповнення картки:",
         reply_markup=get_add_mode_kb(wl_id),
     )
+    track_bot_message(chat_id, m2.message_id)
 
 
 @router.message(AddItemFSM.photo, F.text == "⬅️ Назад")
 async def back_to_title(message: Message, state: FSMContext) -> None:
+    await delete_user_message(message)
     await state.set_state(AddItemFSM.title)
-    await message.answer("✍️ Введіть назву бажаного подарунка:", reply_markup=get_step_back_kb())
+    await replace_bot_screen(
+        message.bot,
+        message.chat.id,
+        "✍️ Введіть назву бажаного подарунка:",
+        reply_markup=get_step_back_kb(),
+    )
 
 
 @router.message(AddItemFSM.price, F.text == "⬅️ Назад")
 async def back_from_price(message: Message, state: FSMContext) -> None:
+    await delete_user_message(message)
     data = await state.get_data()
     if data.get("flow") == "opengraph":
         await state.set_state(AddItemFSM.url_input)
-        await message.answer("🔗 Надішліть посилання на товар:", reply_markup=get_step_back_kb())
+        await replace_bot_screen(
+            message.bot,
+            message.chat.id,
+            "🔗 Надішліть посилання на товар:",
+            reply_markup=get_step_back_kb(),
+        )
     else:
         await state.set_state(AddItemFSM.photo)
-        await message.answer("🖼 Надішліть <b>фото товару</b> або натисніть «Пропустити»:", reply_markup=get_skip_kb())
+        await replace_bot_screen(
+            message.bot,
+            message.chat.id,
+            "🖼 Надішліть <b>фото товару</b> або натисніть «Пропустити»:",
+            reply_markup=get_skip_kb(),
+        )
 
 
 @router.message(AddItemFSM.manual_url, F.text == "⬅️ Назад")
 async def back_to_price_from_url(message: Message, state: FSMContext) -> None:
+    await delete_user_message(message)
     await state.set_state(AddItemFSM.price)
-    await message.answer("💰 Вкажіть <b>орієнтовну ціну</b> або натисніть «Пропустити»:", reply_markup=get_skip_kb())
+    await replace_bot_screen(
+        message.bot,
+        message.chat.id,
+        "💰 Вкажіть <b>орієнтовну ціну</b> або натисніть «Пропустити»:",
+        reply_markup=get_skip_kb(),
+    )
 
 
 @router.message(AddItemFSM.comment, F.text == "⬅️ Назад")
 async def back_from_comment(message: Message, state: FSMContext) -> None:
+    await delete_user_message(message)
     data = await state.get_data()
     if data.get("flow") == "opengraph":
         await state.set_state(AddItemFSM.price)
-        await message.answer("💰 Вкажіть <b>орієнтовну ціну</b> або натисніть «Пропустити»:", reply_markup=get_skip_kb())
+        await replace_bot_screen(
+            message.bot,
+            message.chat.id,
+            "💰 Вкажіть <b>орієнтовну ціну</b> або натисніть «Пропустити»:",
+            reply_markup=get_skip_kb(),
+        )
     else:
         await state.set_state(AddItemFSM.manual_url)
-        await message.answer("🔗 Вставте <b>посилання на товар</b> або натисніть «Пропустити»:", reply_markup=get_skip_kb())
+        await replace_bot_screen(
+            message.bot,
+            message.chat.id,
+            "🔗 Вставте <b>посилання на товар</b> або натисніть «Пропустити»:",
+            reply_markup=get_skip_kb(),
+        )
 
 
 @router.callback_query(AddItemFSM.category, F.data == "add_back_comment")
 async def back_from_category_to_comment(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(AddItemFSM.comment)
-    await callback.message.answer("💬 Додайте <b>коментар</b> або натисніть «Пропустити»:", reply_markup=get_skip_kb())
+    await replace_bot_screen(
+        callback.bot,
+        callback.message.chat.id,
+        "💬 Додайте <b>коментар</b> або натисніть «Пропустити»:",
+        reply_markup=get_skip_kb(),
+        extra_delete_id=callback.message.message_id,
+    )
     await callback.answer()
 
 
 @router.message(AddItemFSM.custom_category, F.text == "⬅️ Назад")
 async def back_to_category_pick(message: Message, state: FSMContext, db_path: str) -> None:
+    await delete_user_message(message)
     data = await state.get_data()
     existing = await get_wishlist_categories(db_path, data["wishlist_id"])
     await state.update_data(cat_choices=existing)
     await state.set_state(AddItemFSM.category)
-    await message.answer(
+    await replace_bot_screen(
+        message.bot,
+        message.chat.id,
         "🏷 Оберіть категорію або натисніть <b>«⏭ Без категорії»</b>:",
         reply_markup=get_category_pick_kb(existing),
     )
@@ -167,21 +241,34 @@ async def back_to_category_pick(message: Message, state: FSMContext, db_path: st
 @router.message(AddItemFSM.url_input)
 async def process_opengraph_url(message: Message, state: FSMContext) -> None:
     raw_text = (message.text or "").strip()
+    await delete_user_message(message)
+    chat_id = message.chat.id
+
     extracted = extract_url(raw_text)
     if not extracted:
-        await message.answer("Не бачу посилання в повідомленні. Надішліть коректне посилання:")
+        await replace_bot_screen(
+            message.bot,
+            chat_id,
+            "Не бачу посилання в повідомленні. Надішліть коректне посилання:",
+            reply_markup=get_step_back_kb(),
+        )
         return
 
     wait_msg = await message.answer("⏳ Зчитую інформацію про товар за посиланням...")
     product = await fetch_product_info(raw_text)
-    await wait_msg.delete()
+    try:
+        await wait_msg.delete()
+    except TelegramBadRequest:
+        pass
 
     final_url = product.extracted_url or extracted
 
     if not product.success or not product.title:
         await state.update_data(flow="manual", url=final_url)
         await state.set_state(AddItemFSM.title)
-        await message.answer(
+        await replace_bot_screen(
+            message.bot,
+            chat_id,
             "⚠️ Сайт заблокував автоматичне зчитування або не містить OpenGraph-тегів.\n"
             "Посилання збережено! Введіть <b>назву товару</b> вручну:",
             reply_markup=get_step_back_kb(),
@@ -197,99 +284,162 @@ async def process_opengraph_url(message: Message, state: FSMContext) -> None:
     )
 
     if product.image_bytes:
-        try:
-            sent = await message.answer_photo(
-                photo=BufferedInputFile(product.image_bytes, filename="product.jpg"),
-                caption=preview_text,
-                reply_markup=get_skip_kb(),
-            )
+        sent = await replace_bot_screen(
+            message.bot,
+            chat_id,
+            preview_text,
+            reply_markup=get_skip_kb(),
+            photo=BufferedInputFile(product.image_bytes, filename="product.jpg"),
+        )
+        if sent.photo:
             await state.update_data(photo_id=sent.photo[-1].file_id)
-            return
-        except TelegramBadRequest:
-            pass
+        return
 
     if product.image_url:
-        try:
-            sent = await message.answer_photo(
-                photo=product.image_url,
-                caption=preview_text,
-                reply_markup=get_skip_kb(),
-            )
+        sent = await replace_bot_screen(
+            message.bot,
+            chat_id,
+            preview_text,
+            reply_markup=get_skip_kb(),
+            photo=product.image_url,
+        )
+        if sent.photo:
             await state.update_data(photo_id=sent.photo[-1].file_id)
-            return
-        except TelegramBadRequest:
-            pass
+        return
 
-    await message.answer(preview_text, reply_markup=get_skip_kb())
+    await replace_bot_screen(message.bot, chat_id, preview_text, reply_markup=get_skip_kb())
 
 
 @router.message(AddItemFSM.title)
 async def process_manual_title(message: Message, state: FSMContext) -> None:
     title = (message.text or "").strip()
+    await delete_user_message(message)
+    chat_id = message.chat.id
+
     if len(title) < 2:
-        await message.answer("Назва занадто коротка. Введіть назву товару:")
+        await replace_bot_screen(
+            message.bot,
+            chat_id,
+            "Назва занадто коротка. Введіть назву товару:",
+            reply_markup=get_step_back_kb(),
+        )
         return
 
     await state.update_data(title=title)
     await state.set_state(AddItemFSM.photo)
-    await message.answer("🖼 Надішліть <b>фото товару</b> або натисніть «Пропустити»:", reply_markup=get_skip_kb())
+    await replace_bot_screen(
+        message.bot,
+        chat_id,
+        "🖼 Надішліть <b>фото товару</b> або натисніть «Пропустити»:",
+        reply_markup=get_skip_kb(),
+    )
 
 
 @router.message(AddItemFSM.photo)
 async def process_manual_photo(message: Message, state: FSMContext) -> None:
-    if message.photo:
-        await state.update_data(photo_id=message.photo[-1].file_id)
-    elif message.text == "⏭ Пропустити":
+    photo_id = message.photo[-1].file_id if message.photo else None
+    is_skip = message.text == "⏭ Пропустити"
+    await delete_user_message(message)
+    chat_id = message.chat.id
+
+    if photo_id:
+        await state.update_data(photo_id=photo_id)
+    elif is_skip:
         await state.update_data(photo_id=None)
     else:
-        await message.answer("Надішліть зображення або натисніть кнопку «⏭ Пропустити»:")
+        await replace_bot_screen(
+            message.bot,
+            chat_id,
+            "Надішліть зображення або натисніть кнопку «⏭ Пропустити»:",
+            reply_markup=get_skip_kb(),
+        )
         return
 
     await state.set_state(AddItemFSM.price)
-    await message.answer("💰 Вкажіть <b>орієнтовну ціну</b> або натисніть «Пропустити»:", reply_markup=get_skip_kb())
+    await replace_bot_screen(
+        message.bot,
+        chat_id,
+        "💰 Вкажіть <b>орієнтовну ціну</b> або натисніть «Пропустити»:",
+        reply_markup=get_skip_kb(),
+    )
 
 
 @router.message(AddItemFSM.price)
 async def process_price(message: Message, state: FSMContext) -> None:
-    price = None if message.text == "⏭ Пропустити" else (message.text or "").strip()
-    await state.update_data(price=price)
+    is_skip = message.text == "⏭ Пропустити"
+    price = None if is_skip else (message.text or "").strip()
+    await delete_user_message(message)
+    chat_id = message.chat.id
 
+    await state.update_data(price=price)
     data = await state.get_data()
+
     if data.get("url"):
         await state.set_state(AddItemFSM.comment)
-        await message.answer("💬 Додайте <b>коментар</b> або натисніть «Пропустити»:", reply_markup=get_skip_kb())
+        await replace_bot_screen(
+            message.bot,
+            chat_id,
+            "💬 Додайте <b>коментар</b> або натисніть «Пропустити»:",
+            reply_markup=get_skip_kb(),
+        )
     else:
         await state.set_state(AddItemFSM.manual_url)
-        await message.answer("🔗 Вставте <b>посилання на товар</b> або натисніть «Пропустити»:", reply_markup=get_skip_kb())
+        await replace_bot_screen(
+            message.bot,
+            chat_id,
+            "🔗 Вставте <b>посилання на товар</b> або натисніть «Пропустити»:",
+            reply_markup=get_skip_kb(),
+        )
 
 
 @router.message(AddItemFSM.manual_url)
 async def process_manual_url(message: Message, state: FSMContext) -> None:
-    if message.text == "⏭ Пропустити":
+    is_skip = message.text == "⏭ Пропустити"
+    raw_text = message.text or ""
+    await delete_user_message(message)
+    chat_id = message.chat.id
+
+    if is_skip:
         await state.update_data(url=None)
     else:
-        extracted = extract_url(message.text or "")
+        extracted = extract_url(raw_text)
         if not extracted:
-            await message.answer("Введіть коректне посилання або натисніть «⏭ Пропустити»:")
+            await replace_bot_screen(
+                message.bot,
+                chat_id,
+                "Введіть коректне посилання або натисніть «⏭ Пропустити»:",
+                reply_markup=get_skip_kb(),
+            )
             return
         await state.update_data(url=extracted)
 
     await state.set_state(AddItemFSM.comment)
-    await message.answer("💬 Додайте <b>коментар</b> або натисніть «Пропустити»:", reply_markup=get_skip_kb())
+    await replace_bot_screen(
+        message.bot,
+        chat_id,
+        "💬 Додайте <b>коментар</b> або натисніть «Пропустити»:",
+        reply_markup=get_skip_kb(),
+    )
 
 
 @router.message(AddItemFSM.comment)
 async def process_comment_ask_category(
     message: Message, state: FSMContext, db_path: str
 ) -> None:
-    comment = None if message.text == "⏭ Пропустити" else (message.text or "").strip()
-    await state.update_data(comment=comment)
+    is_skip = message.text == "⏭ Пропустити"
+    comment = None if is_skip else (message.text or "").strip()
+    await delete_user_message(message)
+    chat_id = message.chat.id
 
+    await state.update_data(comment=comment)
     data = await state.get_data()
     existing = await get_wishlist_categories(db_path, data["wishlist_id"])
     await state.update_data(cat_choices=existing)
     await state.set_state(AddItemFSM.category)
-    await message.answer(
+
+    await replace_bot_screen(
+        message.bot,
+        chat_id,
         "🏷 За бажанням додайте категорію або натисніть <b>«⏭ Без категорії»</b>:",
         reply_markup=get_category_pick_kb(existing),
     )
@@ -300,6 +450,7 @@ async def _finalize_item_save(
 ) -> None:
     data = await state.get_data()
     wl_id = data["wishlist_id"]
+    chat_id = message.chat.id
 
     await add_item(
         db_path=db_path,
@@ -316,15 +467,19 @@ async def _finalize_item_save(
     all_items = await get_wishlist_items(db_path, wl_id)
     cat_counts, uncat_cnt = await get_wishlist_category_counts(db_path, wl_id)
 
+    await clear_bot_ui(message.bot, chat_id)
     cat_note = f" у категорію <b>«{escape(category)}»</b>" if category else ""
-    await message.answer(
+    m1 = await message.answer(
         f"✅ Бажанку <b>«{escape(data['title'])}»</b> додано{cat_note}!",
         reply_markup=get_main_menu(),
     )
-    await message.answer(
+    track_bot_message(chat_id, m1.message_id)
+
+    m2 = await message.answer(
         f"🎁 <b>Ваш вішліст</b>\n📦 Усього бажанок: <b>{len(all_items)}</b>",
         reply_markup=get_single_wishlist_kb(wl_id, len(all_items), cat_counts, uncat_cnt),
     )
+    track_bot_message(chat_id, m2.message_id)
 
 
 @router.callback_query(AddItemFSM.category, F.data.startswith("pick_cat:"))
@@ -339,7 +494,13 @@ async def cb_pick_category(
 
     if token == "CUSTOM":
         await state.set_state(AddItemFSM.custom_category)
-        await callback.message.answer("✍️ Введіть назву категорії:", reply_markup=get_step_back_kb())
+        await replace_bot_screen(
+            callback.bot,
+            callback.message.chat.id,
+            "✍️ Введіть назву категорії:",
+            reply_markup=get_step_back_kb(),
+            extra_delete_id=callback.message.message_id,
+        )
         await callback.answer()
         return
 
@@ -362,8 +523,15 @@ async def process_custom_category(
     message: Message, state: FSMContext, db_path: str
 ) -> None:
     cat = (message.text or "").strip()
+    await delete_user_message(message)
+
     if len(cat) < 2 or len(cat) > 40:
-        await message.answer("Назва категорії має містити від 2 до 40 символів. Спробуйте ще раз:")
+        await replace_bot_screen(
+            message.bot,
+            message.chat.id,
+            "Назва категорії має містити від 2 до 40 символів. Спробуйте ще раз:",
+            reply_markup=get_step_back_kb(),
+        )
         return
 
     await _finalize_item_save(message, state, db_path, cat)

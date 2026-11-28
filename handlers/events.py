@@ -14,6 +14,12 @@ from db.queries import (
 from keyboards.reply import get_main_menu, get_cancel_kb, get_step_back_kb
 from keyboards.inline import get_events_kb, get_event_wishlist_link_kb
 from services.scheduler import check_and_send_reminders
+from services.ui_cleaner import (
+    delete_user_message,
+    clear_bot_ui,
+    track_bot_message,
+    replace_bot_screen,
+)
 
 router = Router(name="events")
 
@@ -56,51 +62,117 @@ def _format_events_list(events: list[dict]) -> str:
     return "\n".join(lines)
 
 
+async def _send_event_saved_screen(
+    message: Message, title: str, day: int, month: int, events: list[dict]
+) -> None:
+    chat_id = message.chat.id
+    await clear_bot_ui(message.bot, chat_id)
+
+    m1 = await message.answer(
+        f"✅ Подію <b>«{escape(title)}»</b> ({day:02d}.{month:02d}) збережено!\n"
+        "Нагадування прийде рівно за <b>2 тижні</b> до дати.",
+        reply_markup=get_main_menu(),
+    )
+    track_bot_message(chat_id, m1.message_id)
+
+    m2 = await message.answer(
+        _format_events_list(events),
+        reply_markup=get_events_kb(events),
+    )
+    track_bot_message(chat_id, m2.message_id)
+
+
 @router.message(F.text == "📅 Календар подій")
 async def show_events_calendar(message: Message, state: FSMContext, db_path: str) -> None:
+    await delete_user_message(message)
     await state.clear()
     events = await get_user_events(db_path, message.from_user.id)
-    await message.answer(_format_events_list(events), reply_markup=get_events_kb(events))
+    await replace_bot_screen(
+        message.bot,
+        message.chat.id,
+        _format_events_list(events),
+        reply_markup=get_events_kb(events),
+    )
 
 
 @router.callback_query(F.data == "ev_create")
 async def cb_start_create_event(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     await state.set_state(AddEventFSM.title)
-    await callback.message.answer("✍️ Введіть назву події:", reply_markup=get_cancel_kb())
+    await replace_bot_screen(
+        callback.bot,
+        callback.message.chat.id,
+        "✍️ Введіть назву події:",
+        reply_markup=get_cancel_kb(),
+        extra_delete_id=callback.message.message_id,
+    )
     await callback.answer()
 
 
 @router.message(AddEventFSM.title)
 async def process_event_title(message: Message, state: FSMContext) -> None:
     title = (message.text or "").strip()
+    await delete_user_message(message)
+    chat_id = message.chat.id
+
     if len(title) < 2 or len(title) > 80:
-        await message.answer("Назва події має містити від 2 до 80 символів. Спробуйте ще раз:")
+        await replace_bot_screen(
+            message.bot,
+            chat_id,
+            "Назва події має містити від 2 до 80 символів. Спробуйте ще раз:",
+            reply_markup=get_cancel_kb(),
+        )
         return
 
     await state.update_data(title=title)
     await state.set_state(AddEventFSM.date_input)
-    await message.answer("📆 Введіть дату події у форматі <b>ДД.ММ</b>:", reply_markup=get_step_back_kb())
+    await replace_bot_screen(
+        message.bot,
+        chat_id,
+        "📆 Введіть дату події у форматі <b>ДД.ММ</b>:",
+        reply_markup=get_step_back_kb(),
+    )
 
 
 @router.message(AddEventFSM.date_input, F.text == "⬅️ Назад")
 async def back_to_event_title(message: Message, state: FSMContext) -> None:
+    await delete_user_message(message)
     await state.set_state(AddEventFSM.title)
-    await message.answer("✍️ Введіть назву події:", reply_markup=get_cancel_kb())
+    await replace_bot_screen(
+        message.bot,
+        message.chat.id,
+        "✍️ Введіть назву події:",
+        reply_markup=get_cancel_kb(),
+    )
 
 
 @router.callback_query(AddEventFSM.wishlist_link, F.data == "ev_back_date")
 async def cb_back_to_event_date(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(AddEventFSM.date_input)
-    await callback.message.answer("📆 Введіть дату події у форматі <b>ДД.ММ</b>:", reply_markup=get_step_back_kb())
+    await replace_bot_screen(
+        callback.bot,
+        callback.message.chat.id,
+        "📆 Введіть дату події у форматі <b>ДД.ММ</b>:",
+        reply_markup=get_step_back_kb(),
+        extra_delete_id=callback.message.message_id,
+    )
     await callback.answer()
 
 
 @router.message(AddEventFSM.date_input)
 async def process_event_date(message: Message, state: FSMContext, db_path: str) -> None:
-    parsed = parse_day_month(message.text or "")
+    raw_text = message.text or ""
+    await delete_user_message(message)
+    chat_id = message.chat.id
+
+    parsed = parse_day_month(raw_text)
     if not parsed:
-        await message.answer("⚠️ Некоректна дата. Введіть день і місяць у форматі <b>ДД.ММ</b>:")
+        await replace_bot_screen(
+            message.bot,
+            chat_id,
+            "⚠️ Некоректна дата. Введіть день і місяць у форматі <b>ДД.ММ</b>:",
+            reply_markup=get_step_back_kb(),
+        )
         return
 
     day, month = parsed
@@ -118,18 +190,14 @@ async def process_event_date(message: Message, state: FSMContext, db_path: str) 
         )
         await state.clear()
         events = await get_user_events(db_path, message.from_user.id)
-
-        await message.answer(
-            f"✅ Подію <b>«{escape(data['title'])}»</b> ({day:02d}.{month:02d}) збережено!\n"
-            "Нагадування прийде рівно за <b>2 тижні</b> до дати.",
-            reply_markup=get_main_menu(),
-        )
-        await message.answer(_format_events_list(events), reply_markup=get_events_kb(events))
+        await _send_event_saved_screen(message, data["title"], day, month, events)
         return
 
     await state.update_data(event_day=day, event_month=month)
     await state.set_state(AddEventFSM.wishlist_link)
-    await message.answer(
+    await replace_bot_screen(
+        message.bot,
+        chat_id,
         "🎁 Бажаєте прив'язати до цієї події збережений вішліст друга, щоб одразу відкрити його з нагадування?",
         reply_markup=get_event_wishlist_link_kb(saved_wishlists),
     )
@@ -155,13 +223,7 @@ async def cb_link_wishlist_to_event(
     )
     await state.clear()
     events = await get_user_events(db_path, callback.from_user.id)
-
-    await callback.message.answer(
-        f"✅ Подію <b>«{escape(title)}»</b> ({day:02d}.{month:02d}) збережено!\n"
-        "Нагадування прийде рівно за <b>2 тижні</b> до дати.",
-        reply_markup=get_main_menu(),
-    )
-    await callback.message.answer(_format_events_list(events), reply_markup=get_events_kb(events))
+    await _send_event_saved_screen(callback.message, title, day, month, events)
     await callback.answer()
 
 
@@ -173,6 +235,11 @@ async def cb_delete_event(callback: CallbackQuery, db_path: str) -> None:
 
     await callback.answer("Подію видалено 🗑")
     await callback.message.edit_text(_format_events_list(events), reply_markup=get_events_kb(events))
+    await clear_bot_ui(
+        callback.bot,
+        callback.message.chat.id,
+        keep_message_id=callback.message.message_id,
+    )
 
 
 @router.callback_query(F.data == "ev_test_reminders")
