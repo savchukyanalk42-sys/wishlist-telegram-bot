@@ -1,7 +1,5 @@
 import json
 import re
-import struct
-import zlib
 from dataclasses import dataclass
 from urllib.parse import urljoin
 import aiohttp
@@ -18,32 +16,6 @@ class ParsedProduct:
     description: str | None = None
     extracted_url: str | None = None
     success: bool = False
-
-
-def make_placeholder_png(
-    width: int = 640, height: int = 240, rgb: tuple[int, int, int] = (237, 231, 246)
-) -> bytes:
-    """Генерує легкий PNG-банер для карток без власного фото, щоб карусель працювала без видалення повідомлень."""
-    raw_row = b"\x00" + bytes(rgb) * width
-    raw_data = raw_row * height
-
-    def chunk(tag: bytes, data: bytes) -> bytes:
-        return (
-            struct.pack(">I", len(data))
-            + tag
-            + data
-            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-        )
-
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", ihdr)
-        + chunk(b"IDAT", zlib.compress(raw_data))
-        + chunk(b"IEND", b"")
-    )
-
-
 def extract_url(raw_text: str) -> str | None:
     text = raw_text.strip()
     match = URL_REGEX.search(text)

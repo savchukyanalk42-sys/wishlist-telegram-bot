@@ -2,7 +2,7 @@ from html import escape
 from aiogram import Router, F
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
-from aiogram.types import Message, CallbackQuery, InputMediaPhoto, BufferedInputFile
+from aiogram.types import Message, CallbackQuery, InputMediaPhoto
 
 from db.queries import (
     get_wishlist_by_id,
@@ -13,11 +13,8 @@ from db.queries import (
     unbook_item,
 )
 from keyboards.inline import get_saved_wishlists_kb, get_guest_card_kb
-from services.parser import make_placeholder_png
 
 router = Router(name="guest")
-
-_GUEST_PLACEHOLDER_FILE_ID: str | None = None
 
 
 def format_guest_item_caption(
@@ -45,18 +42,9 @@ def format_guest_item_caption(
     return "\n".join(lines)
 
 
-def _get_guest_media(item: dict) -> str | BufferedInputFile:
-    if item.get("photo_id"):
-        return item["photo_id"]
-    if _GUEST_PLACEHOLDER_FILE_ID:
-        return _GUEST_PLACEHOLDER_FILE_ID
-    return BufferedInputFile(make_placeholder_png(), filename="guest_card.png")
-
-
 async def send_guest_wishlist_entry(
     message: Message, db_path: str, wishlist: dict, current_user_id: int
 ) -> None:
-    global _GUEST_PLACEHOLDER_FILE_ID
     items = await get_wishlist_items_for_guest(db_path, wishlist["id"])
     owner_name = wishlist.get("owner_name") or "Друг"
     is_owner = wishlist["owner_id"] == current_user_id
@@ -80,21 +68,18 @@ async def send_guest_wishlist_entry(
         is_owner=is_owner,
     )
 
-    try:
-        sent = await message.answer_photo(
-            photo=_get_guest_media(item),
-            caption=caption,
-            reply_markup=kb,
-        )
-    except TelegramBadRequest:
-        sent = await message.answer_photo(
-            photo=BufferedInputFile(make_placeholder_png(), filename="guest_card.png"),
-            caption=caption,
-            reply_markup=kb,
-        )
+    if item.get("photo_id"):
+        try:
+            await message.answer_photo(
+                photo=item["photo_id"],
+                caption=caption,
+                reply_markup=kb,
+            )
+            return
+        except TelegramBadRequest:
+            pass
 
-    if not item.get("photo_id") and sent.photo:
-        _GUEST_PLACEHOLDER_FILE_ID = sent.photo[-1].file_id
+    await message.answer(text=caption, reply_markup=kb)
 
 
 async def _render_guest_card(
@@ -105,7 +90,6 @@ async def _render_guest_card(
     index: int,
     total: int,
 ) -> None:
-    global _GUEST_PLACEHOLDER_FILE_ID
     current_user_id = callback.from_user.id
     is_owner = wishlist["owner_id"] == current_user_id
 
@@ -119,45 +103,38 @@ async def _render_guest_card(
         current_user_id=current_user_id,
         is_owner=is_owner,
     )
-    media_source = _get_guest_media(item)
+    photo_id = item.get("photo_id")
 
-    if callback.message.photo:
+    if photo_id:
+        if callback.message.photo:
+            try:
+                await callback.message.edit_media(
+                    media=InputMediaPhoto(media=photo_id, caption=caption),
+                    reply_markup=kb,
+                )
+                return
+            except TelegramBadRequest:
+                pass
+        else:
+            try:
+                await callback.message.answer_photo(
+                    photo=photo_id,
+                    caption=caption,
+                    reply_markup=kb,
+                )
+                await callback.message.delete()
+                return
+            except TelegramBadRequest:
+                pass
+
+    if not callback.message.photo:
         try:
-            edited = await callback.message.edit_media(
-                media=InputMediaPhoto(media=media_source, caption=caption),
-                reply_markup=kb,
-            )
-            if not item.get("photo_id") and edited.photo:
-                _GUEST_PLACEHOLDER_FILE_ID = edited.photo[-1].file_id
+            await callback.message.edit_text(text=caption, reply_markup=kb)
             return
         except TelegramBadRequest:
-            fallback = _GUEST_PLACEHOLDER_FILE_ID or BufferedInputFile(
-                make_placeholder_png(), filename="guest_card.png"
-            )
-            edited = await callback.message.edit_media(
-                media=InputMediaPhoto(media=fallback, caption=caption),
-                reply_markup=kb,
-            )
-            if edited.photo:
-                _GUEST_PLACEHOLDER_FILE_ID = edited.photo[-1].file_id
-            return
+            pass
 
-    try:
-        sent = await callback.message.answer_photo(
-            photo=media_source,
-            caption=caption,
-            reply_markup=kb,
-        )
-    except TelegramBadRequest:
-        sent = await callback.message.answer_photo(
-            photo=BufferedInputFile(make_placeholder_png(), filename="guest_card.png"),
-            caption=caption,
-            reply_markup=kb,
-        )
-
-    if not item.get("photo_id") and sent.photo:
-        _GUEST_PLACEHOLDER_FILE_ID = sent.photo[-1].file_id
-
+    await callback.message.answer(text=caption, reply_markup=kb)
     try:
         await callback.message.delete()
     except TelegramBadRequest:

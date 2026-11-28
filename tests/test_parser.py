@@ -1,7 +1,6 @@
 from services.parser import (
     extract_url,
     parse_opengraph_html,
-    make_placeholder_png,
 )
 
 
@@ -59,9 +58,3 @@ def test_parse_opengraph_empty_page() -> None:
     assert result.success is False
     assert result.title is None
     assert result.image_url is None
-
-
-def test_make_placeholder_png_signature() -> None:
-    png_data = make_placeholder_png()
-    assert png_data.startswith(b"\x89PNG\r\n\x1a\n")
-    assert len(png_data) > 100

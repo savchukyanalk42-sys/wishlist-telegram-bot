@@ -3,7 +3,7 @@ from aiogram import Router, F, Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import StatesGroup, State
-from aiogram.types import Message, CallbackQuery, InputMediaPhoto, BufferedInputFile
+from aiogram.types import Message, CallbackQuery, InputMediaPhoto
 from aiogram.utils.deep_linking import create_start_link
 
 from db.queries import (
@@ -20,11 +20,8 @@ from keyboards.inline import (
     get_wishlist_manage_kb,
     get_owner_card_kb,
 )
-from services.parser import make_placeholder_png
 
 router = Router(name="wishlists")
-
-_PLACEHOLDER_FILE_ID: str | None = None
 
 
 class CreateWishlistFSM(StatesGroup):
@@ -47,60 +44,44 @@ def format_owner_item_caption(item: dict, wishlist_title: str) -> str:
     return "\n".join(lines)
 
 
-def _get_card_media(item: dict) -> str | BufferedInputFile:
-    if item.get("photo_id"):
-        return item["photo_id"]
-    if _PLACEHOLDER_FILE_ID:
-        return _PLACEHOLDER_FILE_ID
-    return BufferedInputFile(make_placeholder_png(), filename="wishlist_card.png")
-
-
 async def _render_owner_card(
     callback: CallbackQuery, item: dict, wishlist_title: str, wl_id: int, index: int, total: int
 ) -> None:
-    global _PLACEHOLDER_FILE_ID
     caption = format_owner_item_caption(item, wishlist_title)
     kb = get_owner_card_kb(wl_id, item["id"], index, total)
-    media_source = _get_card_media(item)
+    photo_id = item.get("photo_id")
 
-    if callback.message.photo:
+    if photo_id:
+        if callback.message.photo:
+            try:
+                await callback.message.edit_media(
+                    media=InputMediaPhoto(media=photo_id, caption=caption),
+                    reply_markup=kb,
+                )
+                return
+            except TelegramBadRequest:
+                pass
+        else:
+            try:
+                await callback.message.answer_photo(
+                    photo=photo_id,
+                    caption=caption,
+                    reply_markup=kb,
+                )
+                await callback.message.delete()
+                return
+            except TelegramBadRequest:
+                pass
+
+    # Картка без фото — відображаємо як чисте текстове повідомлення
+    if not callback.message.photo:
         try:
-            edited = await callback.message.edit_media(
-                media=InputMediaPhoto(media=media_source, caption=caption),
-                reply_markup=kb,
-            )
-            if not item.get("photo_id") and edited.photo:
-                _PLACEHOLDER_FILE_ID = edited.photo[-1].file_id
+            await callback.message.edit_text(text=caption, reply_markup=kb)
             return
         except TelegramBadRequest:
-            fallback = _PLACEHOLDER_FILE_ID or BufferedInputFile(
-                make_placeholder_png(), filename="wishlist_card.png"
-            )
-            edited = await callback.message.edit_media(
-                media=InputMediaPhoto(media=fallback, caption=caption),
-                reply_markup=kb,
-            )
-            if edited.photo:
-                _PLACEHOLDER_FILE_ID = edited.photo[-1].file_id
-            return
+            pass
 
-    # Перший перехід із текстового меню списку у режим карток
-    try:
-        sent = await callback.message.answer_photo(
-            photo=media_source,
-            caption=caption,
-            reply_markup=kb,
-        )
-    except TelegramBadRequest:
-        sent = await callback.message.answer_photo(
-            photo=BufferedInputFile(make_placeholder_png(), filename="wishlist_card.png"),
-            caption=caption,
-            reply_markup=kb,
-        )
-
-    if not item.get("photo_id") and sent.photo:
-        _PLACEHOLDER_FILE_ID = sent.photo[-1].file_id
-
+    await callback.message.answer(text=caption, reply_markup=kb)
     try:
         await callback.message.delete()
     except TelegramBadRequest:
