@@ -10,6 +10,16 @@ def _format_item_button_label(prefix: str, title: str, price: str | None) -> str
     return label[:45].rstrip() + "..." if len(label) > 48 else label
 
 
+def get_main_menu_inline_kb() -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🎁 Мій вішліст", callback_data="nav:my_wishlist")
+    builder.button(text="➕ Додати бажанку", callback_data="nav:add_item")
+    builder.button(text="👀 Списки друзів", callback_data="nav:friends")
+    builder.button(text="📅 Календар подій", callback_data="nav:events")
+    builder.adjust(2)
+    return builder.as_markup()
+
+
 def get_single_wishlist_kb(
     wishlist_id: int,
     items_count: int,
@@ -40,6 +50,7 @@ def get_single_wishlist_kb(
             )
     builder.button(text="➕ Додати бажанку", callback_data=f"add_to_wl:{wishlist_id}")
     builder.button(text="🔗 Моє посилання для друзів", callback_data=f"wl_share:{wishlist_id}")
+    builder.button(text="🏠 Головне меню", callback_data="nav:main_menu")
     builder.adjust(1)
     return builder.as_markup()
 
@@ -133,6 +144,7 @@ def get_add_mode_kb(wishlist_id: int) -> InlineKeyboardMarkup:
     builder.button(text="🔗 За посиланням (автозаповнення)", callback_data="add_mode:url")
     builder.button(text="✍️ Вручну (покроково)", callback_data="add_mode:manual")
     builder.button(text="🔙 Назад до вішліста", callback_data=f"wl_open:{wishlist_id}")
+    builder.button(text="🏠 Головне меню", callback_data="nav:main_menu")
     builder.adjust(1)
     return builder.as_markup()
 
@@ -158,6 +170,7 @@ def get_saved_wishlists_kb(wishlists: list[dict[str, Any]]) -> InlineKeyboardMar
             text=f"👤 {wl['owner_name']} ({wl['items_count']})",
             callback_data=f"guest_cats:{wl['id']}",
         )
+    builder.button(text="🏠 Головне меню", callback_data="nav:main_menu")
     builder.adjust(1)
     return builder.as_markup()
 
@@ -196,6 +209,7 @@ def get_guest_categories_kb(
     else:
         builder.button(text="🗑 Прибрати зі списків друзів", callback_data=f"guest_unsave:{wishlist_id}")
         builder.button(text="🔙 До списків друзів", callback_data="guest_list")
+        builder.button(text="🏠 Головне меню", callback_data="nav:main_menu")
     builder.adjust(1)
     return builder.as_markup()
 
@@ -287,6 +301,7 @@ def get_events_kb(events: list[dict[str, Any]]) -> InlineKeyboardMarkup:
     builder.button(text="➕ Додати подію", callback_data="ev_create")
     if events:
         builder.button(text="🔔 Перевірити нагадування зараз", callback_data="ev_test_reminders")
+    builder.button(text="🏠 Головне меню", callback_data="nav:main_menu")
     builder.adjust(1)
     return builder.as_markup()
 

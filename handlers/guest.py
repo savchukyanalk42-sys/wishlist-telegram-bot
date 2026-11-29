@@ -1,6 +1,7 @@
 from html import escape
 from aiogram import Router, F
 from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message, CallbackQuery, InputMediaPhoto
 
@@ -25,6 +26,8 @@ from services.ui_cleaner import (
     clear_bot_ui,
     track_bot_message,
     replace_bot_screen,
+    ensure_main_menu_anchor,
+    has_override_keyboard,
 )
 
 router = Router(name="guest")
@@ -95,11 +98,15 @@ async def send_guest_wishlist_entry(
     is_owner = wishlist["owner_id"] == current_user_id
 
     if clear_before:
+        await ensure_main_menu_anchor(message.bot, chat_id)
         await clear_bot_ui(message.bot, chat_id)
 
     if not all_items:
         sent = await message.answer(
             f"👤 <b>Вішліст: {escape(owner_name)}</b>\n\nУ цьому списку поки немає жодної бажанки.",
+            reply_markup=get_guest_categories_kb(
+                wishlist["id"], 0, [], 0, is_owner=is_owner
+            ),
         )
         track_bot_message(chat_id, sent.message_id)
         return
@@ -181,45 +188,53 @@ async def _render_guest_card(
     )
 
 
+def _build_friends_list_screen(saved: list[dict]) -> tuple[str, object]:
+    if not saved:
+        text = (
+            "👀 <b>Списки друзів порожні.</b>\n\n"
+            "Коли друг надішле вам своє посилання на вішліст, перейдіть за ним — "
+            "він автоматично збережеться в цьому розділі."
+        )
+    else:
+        text = "👀 <b>Збережені вішлісти друзів:</b>\nОберіть людину для перегляду бажанок:"
+    return text, get_saved_wishlists_kb(saved)
+
+
 @router.message(F.text == "👀 Списки друзів")
 async def show_friends_wishlists(message: Message, state: FSMContext, db_path: str) -> None:
     await delete_user_message(message)
     await state.clear()
     saved = await get_saved_wishlists(db_path, message.from_user.id)
-    if not saved:
-        await replace_bot_screen(
-            message.bot,
-            message.chat.id,
-            "👀 <b>Списки друзів порожні.</b>\n\n"
-            "Коли друг надішле вам своє посилання на вішліст, перейдіть за ним — "
-            "він автоматично збережеться в цьому розділі.",
-        )
-        return
+    text, kb = _build_friends_list_screen(saved)
+    await replace_bot_screen(message.bot, message.chat.id, text, reply_markup=kb)
 
-    await replace_bot_screen(
-        message.bot,
-        message.chat.id,
-        "👀 <b>Збережені вішлісти друзів:</b>\nОберіть людину для перегляду бажанок:",
-        reply_markup=get_saved_wishlists_kb(saved),
-    )
+
+@router.callback_query(StateFilter("*"), F.data == "nav:friends")
+async def cb_nav_friends(callback: CallbackQuery, state: FSMContext, db_path: str) -> None:
+    await state.clear()
+    saved = await get_saved_wishlists(db_path, callback.from_user.id)
+    text, kb = _build_friends_list_screen(saved)
+    chat_id = callback.message.chat.id
+    msg_id = callback.message.message_id
+
+    if not callback.message.photo and not has_override_keyboard(chat_id):
+        await callback.message.edit_text(text, reply_markup=kb)
+        await clear_bot_ui(callback.bot, chat_id, keep_message_id=msg_id)
+    else:
+        await replace_bot_screen(callback.bot, chat_id, text, reply_markup=kb, extra_delete_id=msg_id)
+    await callback.answer()
 
 
 @router.callback_query(F.data == "guest_list")
 async def cb_back_to_friends_lists(callback: CallbackQuery, db_path: str) -> None:
     saved = await get_saved_wishlists(db_path, callback.from_user.id)
-    text = (
-        "👀 <b>Збережені вішлісти друзів:</b>\nОберіть людину для перегляду:"
-        if saved
-        else "👀 У вас поки немає збережених списків друзів."
-    )
+    text, kb = _build_friends_list_screen(saved)
     chat_id = callback.message.chat.id
     msg_id = callback.message.message_id
     if callback.message.photo:
-        await replace_bot_screen(
-            callback.bot, chat_id, text, reply_markup=get_saved_wishlists_kb(saved), extra_delete_id=msg_id
-        )
+        await replace_bot_screen(callback.bot, chat_id, text, reply_markup=kb, extra_delete_id=msg_id)
     else:
-        await callback.message.edit_text(text, reply_markup=get_saved_wishlists_kb(saved))
+        await callback.message.edit_text(text, reply_markup=kb)
         await clear_bot_ui(callback.bot, chat_id, keep_message_id=msg_id)
     await callback.answer()
 
@@ -374,18 +389,13 @@ async def cb_unsave_friend_wishlist(callback: CallbackQuery, db_path: str) -> No
     await remove_saved_wishlist(db_path, callback.from_user.id, wl_id)
     saved = await get_saved_wishlists(db_path, callback.from_user.id)
 
-    text = (
-        "🗑 Список прибрано зі збережених.\n\n👀 <b>Збережені вішлісти друзів:</b>"
-        if saved
-        else "🗑 Список прибрано зі збережених."
-    )
+    base_text, kb = _build_friends_list_screen(saved)
+    text = f"🗑 Список прибрано зі збережених.\n\n{base_text}"
     chat_id = callback.message.chat.id
     msg_id = callback.message.message_id
     await callback.answer("Видалено зі списків друзів")
     if callback.message.photo:
-        await replace_bot_screen(
-            callback.bot, chat_id, text, reply_markup=get_saved_wishlists_kb(saved), extra_delete_id=msg_id
-        )
+        await replace_bot_screen(callback.bot, chat_id, text, reply_markup=kb, extra_delete_id=msg_id)
     else:
-        await callback.message.edit_text(text, reply_markup=get_saved_wishlists_kb(saved))
+        await callback.message.edit_text(text, reply_markup=kb)
         await clear_bot_ui(callback.bot, chat_id, keep_message_id=msg_id)

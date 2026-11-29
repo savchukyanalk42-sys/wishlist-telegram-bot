@@ -1,6 +1,7 @@
 from datetime import datetime
 from html import escape
 from aiogram import Router, F
+from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import StatesGroup, State
 from aiogram.types import Message, CallbackQuery
@@ -19,6 +20,8 @@ from services.ui_cleaner import (
     clear_bot_ui,
     track_bot_message,
     replace_bot_screen,
+    set_main_menu_anchor,
+    has_override_keyboard,
 )
 
 router = Router(name="events")
@@ -68,12 +71,13 @@ async def _send_event_saved_screen(
     chat_id = message.chat.id
     await clear_bot_ui(message.bot, chat_id)
 
-    m1 = await message.answer(
+    await set_main_menu_anchor(
+        message.bot,
+        chat_id,
         f"✅ Подію <b>«{escape(title)}»</b> ({day:02d}.{month:02d}) збережено!\n"
         "Нагадування прийде рівно за <b>2 тижні</b> до дати.",
         reply_markup=get_main_menu(),
     )
-    track_bot_message(chat_id, m1.message_id)
 
     m2 = await message.answer(
         _format_events_list(events),
@@ -93,6 +97,23 @@ async def show_events_calendar(message: Message, state: FSMContext, db_path: str
         _format_events_list(events),
         reply_markup=get_events_kb(events),
     )
+
+
+@router.callback_query(StateFilter("*"), F.data == "nav:events")
+async def cb_nav_events(callback: CallbackQuery, state: FSMContext, db_path: str) -> None:
+    await state.clear()
+    events = await get_user_events(db_path, callback.from_user.id)
+    text = _format_events_list(events)
+    kb = get_events_kb(events)
+    chat_id = callback.message.chat.id
+    msg_id = callback.message.message_id
+
+    if not callback.message.photo and not has_override_keyboard(chat_id):
+        await callback.message.edit_text(text, reply_markup=kb)
+        await clear_bot_ui(callback.bot, chat_id, keep_message_id=msg_id)
+    else:
+        await replace_bot_screen(callback.bot, chat_id, text, reply_markup=kb, extra_delete_id=msg_id)
+    await callback.answer()
 
 
 @router.callback_query(F.data == "ev_create")

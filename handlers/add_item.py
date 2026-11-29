@@ -19,6 +19,7 @@ from keyboards.inline import (
     get_add_mode_kb,
     get_category_pick_kb,
     get_single_wishlist_kb,
+    get_main_menu_inline_kb,
 )
 from services.parser import fetch_product_info, extract_url
 from services.ui_cleaner import (
@@ -26,6 +27,8 @@ from services.ui_cleaner import (
     clear_bot_ui,
     track_bot_message,
     replace_bot_screen,
+    set_main_menu_anchor,
+    has_override_keyboard,
 )
 
 router = Router(name="add_item")
@@ -48,8 +51,17 @@ async def cancel_any_fsm(message: Message, state: FSMContext) -> None:
     await delete_user_message(message)
     current_state = await state.get_state()
     await state.clear()
-    text = "Головне меню:" if current_state is None else "❌ Дію скасовано. Повертаємось у головне меню."
-    await replace_bot_screen(message.bot, message.chat.id, text, reply_markup=get_main_menu())
+    chat_id = message.chat.id
+
+    status = "Головне меню:" if current_state is None else "❌ Дію скасовано."
+    await clear_bot_ui(message.bot, chat_id)
+    await set_main_menu_anchor(message.bot, chat_id, status, reply_markup=get_main_menu())
+
+    menu_msg = await message.answer(
+        "🏠 <b>Головне меню</b>\n\nОберіть потрібний розділ нижче:",
+        reply_markup=get_main_menu_inline_kb(),
+    )
+    track_bot_message(chat_id, menu_msg.message_id)
 
 
 @router.message(F.text == "➕ Додати бажанку")
@@ -66,6 +78,28 @@ async def start_add_item_menu(message: Message, state: FSMContext, db_path: str)
         "➕ <b>Додавання бажанки у ваш вішліст</b>\n\nОберіть спосіб заповнення картки:",
         reply_markup=get_add_mode_kb(wl["id"]),
     )
+
+
+@router.callback_query(StateFilter("*"), F.data == "nav:add_item")
+async def cb_nav_add_item(callback: CallbackQuery, state: FSMContext, db_path: str) -> None:
+    await state.clear()
+    wl = await get_or_create_main_wishlist(
+        db_path, callback.from_user.id, callback.from_user.full_name
+    )
+    await state.update_data(wishlist_id=wl["id"])
+    await state.set_state(AddItemFSM.choose_mode)
+
+    text = "➕ <b>Додавання бажанки у ваш вішліст</b>\n\nОберіть спосіб заповнення картки:"
+    kb = get_add_mode_kb(wl["id"])
+    chat_id = callback.message.chat.id
+    msg_id = callback.message.message_id
+
+    if not callback.message.photo and not has_override_keyboard(chat_id):
+        await callback.message.edit_text(text, reply_markup=kb)
+        await clear_bot_ui(callback.bot, chat_id, keep_message_id=msg_id)
+    else:
+        await replace_bot_screen(callback.bot, chat_id, text, reply_markup=kb, extra_delete_id=msg_id)
+    await callback.answer()
 
 
 @router.callback_query(F.data.startswith("add_to_wl:"))
@@ -132,8 +166,9 @@ async def back_to_choose_mode(message: Message, state: FSMContext) -> None:
     await state.set_state(AddItemFSM.choose_mode)
 
     await clear_bot_ui(message.bot, chat_id)
-    m1 = await message.answer("Повертаємось до вибору способу:", reply_markup=get_main_menu())
-    track_bot_message(chat_id, m1.message_id)
+    await set_main_menu_anchor(
+        message.bot, chat_id, "Повертаємось до вибору способу:", reply_markup=get_main_menu()
+    )
 
     m2 = await message.answer(
         "➕ <b>Додавання бажанки у ваш вішліст</b>\n\nОберіть спосіб заповнення картки:",
@@ -469,11 +504,12 @@ async def _finalize_item_save(
 
     await clear_bot_ui(message.bot, chat_id)
     cat_note = f" у категорію <b>«{escape(category)}»</b>" if category else ""
-    m1 = await message.answer(
+    await set_main_menu_anchor(
+        message.bot,
+        chat_id,
         f"✅ Бажанку <b>«{escape(data['title'])}»</b> додано{cat_note}!",
         reply_markup=get_main_menu(),
     )
-    track_bot_message(chat_id, m1.message_id)
 
     m2 = await message.answer(
         f"🎁 <b>Ваш вішліст</b>\n📦 Усього бажанок: <b>{len(all_items)}</b>",

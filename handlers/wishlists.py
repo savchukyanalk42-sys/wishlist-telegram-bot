@@ -1,6 +1,7 @@
 from html import escape
 from aiogram import Router, F, Bot
 from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import StatesGroup, State
 from aiogram.types import Message, CallbackQuery, InputMediaPhoto
@@ -31,6 +32,8 @@ from services.ui_cleaner import (
     clear_bot_ui,
     track_bot_message,
     replace_bot_screen,
+    set_main_menu_anchor,
+    has_override_keyboard,
 )
 
 router = Router(name="wishlists")
@@ -95,9 +98,7 @@ async def _send_owner_card_with_status(
 ) -> None:
     chat_id = message.chat.id
     await clear_bot_ui(message.bot, chat_id)
-
-    m_status = await message.answer(status_text, reply_markup=get_main_menu())
-    track_bot_message(chat_id, m_status.message_id)
+    await set_main_menu_anchor(message.bot, chat_id, status_text, reply_markup=get_main_menu())
 
     caption = format_owner_item_caption(item)
     kb = get_owner_card_kb(wl_id, item["id"], cat_token, index, total)
@@ -118,9 +119,9 @@ async def _send_owner_card_with_status(
 async def _send_edit_menu_message(message: Message, item: dict, prompt: str, kb) -> None:
     chat_id = message.chat.id
     await clear_bot_ui(message.bot, chat_id)
-
-    m_info = await message.answer("Повертаємось до редагування:", reply_markup=get_main_menu())
-    track_bot_message(chat_id, m_info.message_id)
+    await set_main_menu_anchor(
+        message.bot, chat_id, "Повертаємось до редагування:", reply_markup=get_main_menu()
+    )
 
     caption = f"{format_owner_item_caption(item)}\n\n{prompt}"
     if item.get("photo_id"):
@@ -208,6 +209,27 @@ async def show_my_wishlist(message: Message, state: FSMContext, db_path: str) ->
         _build_wishlist_overview_text(len(items), bool(cat_counts)),
         reply_markup=get_single_wishlist_kb(wl["id"], len(items), cat_counts, uncategorized_count),
     )
+
+
+@router.callback_query(StateFilter("*"), F.data == "nav:my_wishlist")
+async def cb_nav_my_wishlist(callback: CallbackQuery, state: FSMContext, db_path: str) -> None:
+    await state.clear()
+    wl = await get_or_create_main_wishlist(
+        db_path, callback.from_user.id, callback.from_user.full_name
+    )
+    items = await get_wishlist_items(db_path, wl["id"])
+    cat_counts, uncategorized_count = await get_wishlist_category_counts(db_path, wl["id"])
+    text = _build_wishlist_overview_text(len(items), bool(cat_counts))
+    kb = get_single_wishlist_kb(wl["id"], len(items), cat_counts, uncategorized_count)
+    chat_id = callback.message.chat.id
+    msg_id = callback.message.message_id
+
+    if not callback.message.photo and not has_override_keyboard(chat_id):
+        await callback.message.edit_text(text, reply_markup=kb)
+        await clear_bot_ui(callback.bot, chat_id, keep_message_id=msg_id)
+    else:
+        await replace_bot_screen(callback.bot, chat_id, text, reply_markup=kb, extra_delete_id=msg_id)
+    await callback.answer()
 
 
 @router.callback_query(F.data.startswith("wl_open:"))
